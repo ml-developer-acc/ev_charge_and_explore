@@ -6,3 +6,10 @@ __pycache__/
 .venv/
 .DS_Store
 ocm-gb.json
+
+# iPhone app build output
+ios/**/.build/
+ios/**/.swiftpm/
+ios/**/xcuserdata/
+ios/**/DerivedData/
+*.xcuserstate
