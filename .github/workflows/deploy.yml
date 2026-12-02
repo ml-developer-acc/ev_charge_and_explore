@@ -25,6 +25,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      latest: ${{ steps.latest.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,14 +68,31 @@ jobs:
           sed -i -e "s|src=\"app.js\"|src=\"app.js?v=$v\"|" -e "s|href=\"style.css\"|href=\"style.css?v=$v\"|" site/index.html
           grep -q "app.js?v=$v" site/index.html && grep -q "style.css?v=$v" site/index.html
 
+      # Builds queue one after another, and an older queued build can finish after a newer one. Only publish
+      # if no newer commit has changed the site since this one (Worker-only changes don't count: they don't
+      # start a site build, so skipping for them would leave the site behind).
+      - name: Check this is still the latest site version
+        id: latest
+        run: |
+          git fetch -q origin main
+          if git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(exclude)worker' ':(exclude).github/workflows/worker.yml'; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main has newer site changes than ${GITHUB_SHA::7}; not publishing this build (the newer build will)."
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/configure-pages@v5
+        if: steps.latest.outputs.latest == 'true'
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.latest.outputs.latest == 'true'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.latest == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
