@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 
 API = 'https://api.openchargemap.io/v3'
-USER_AGENT = 'charge-and-do-build/1.0 (weekly UK data build)'
+USER_AGENT = 'charge-and-explore-build/1.0 (weekly UK data build)'
 PAGE_SIZE = 1000
 
 # Usage types (from /referencedata): 2 = Private - Restricted Access, 3 = Privately Owned - Notice Required.

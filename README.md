@@ -1,4 +1,4 @@
-# Charge & Do
+# Charge & Explore
 
 Find a UK EV charger with something worth doing while the car charges.
 
