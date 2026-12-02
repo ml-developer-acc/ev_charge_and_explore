@@ -61,12 +61,23 @@ jobs:
 
       # Version the script/style links with the commit, so browsers fetch new code straight after
       # a deploy instead of reusing their cached copy (GitHub Pages lets browsers cache for 10 min).
+      # Google Maps settings come from the GOOGLE_MAPS_API_KEY and GOOGLE_MAPS_MAP_ID repo secrets. Without them
+      # (or if they don't look like a key/ID) config.js stays empty and the site uses the free Esri map.
       - name: Assemble site
+        env:
+          GMAPS_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          GMAPS_MAP_ID: ${{ secrets.GOOGLE_MAPS_MAP_ID }}
         run: |
-          cp index.html app.js style.css categories.json site/
+          cp index.html app.js mapview.js config.js style.css categories.json site/
+          key=""; mapid=""
+          if [[ "$GMAPS_KEY" =~ ^[A-Za-z0-9_-]{20,80}$ ]]; then key="$GMAPS_KEY"; fi
+          if [[ "$GMAPS_MAP_ID" =~ ^[A-Za-z0-9_-]{4,64}$ ]]; then mapid="$GMAPS_MAP_ID"; fi
+          if [ -n "$key" ] && [ -n "$mapid" ]; then echo "Google Maps: configured"; else echo "::notice::Google Maps not configured; the site will use the Esri map."; fi
+          printf "window.CE_CONFIG = { googleMapsKey: '%s', googleMapId: '%s' };\n" "$key" "$mapid" > site/config.js
           v="${GITHUB_SHA::7}"
-          sed -i -e "s|src=\"app.js\"|src=\"app.js?v=$v\"|" -e "s|href=\"style.css\"|href=\"style.css?v=$v\"|" site/index.html
-          grep -q "app.js?v=$v" site/index.html && grep -q "style.css?v=$v" site/index.html
+          sed -i -e "s|src=\"app.js\"|src=\"app.js?v=$v\"|" -e "s|src=\"mapview.js\"|src=\"mapview.js?v=$v\"|" \
+                 -e "s|src=\"config.js\"|src=\"config.js?v=$v\"|" -e "s|href=\"style.css\"|href=\"style.css?v=$v\"|" site/index.html
+          for f in app.js mapview.js config.js style.css; do grep -q "$f?v=$v" site/index.html; done
 
       # Builds queue one after another, and an older queued build can finish after a newer one. Only publish
       # if no newer commit has changed the site since this one (Worker-only changes don't count: they don't

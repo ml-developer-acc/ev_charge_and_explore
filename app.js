@@ -362,75 +362,12 @@ function rankChargers(chargers, opts) {
 // ---------------------------------------------------------------------------
 // Map + UI
 // ---------------------------------------------------------------------------
-// Canvas copes with thousands of dots. On touch screens people pinch to zoom, so the +/- buttons are left off there.
-const isTouch = window.matchMedia?.('(pointer: coarse)').matches;
-const map = L.map('map', { preferCanvas: true, zoomControl: !isTouch }).setView([54.5, -3], 6);
-map.attributionControl.setPrefix('<a href="https://leafletjs.com">Leaflet</a>');
-// Base maps: Esri tiles (no key needed; checked Nov 2026 by looking at the actual tiles; CARTO
-// started returning "API key required" images) plus the standard OSM style.
-// The grey "Canvas" styles carry no labels, so each is paired with its matching label layer.
-const OSM_CREDIT = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
-const ESRI_CREDIT = 'Powered by <a href="https://www.esri.com">Esri</a> · Esri, HERE, Garmin, ' + OSM_CREDIT;
-const esri = (service, opts = {}) => L.tileLayer(
-  `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/{z}/{y}/{x}`,
-  { maxZoom: 19, maxNativeZoom: 19, attribution: ESRI_CREDIT, ...opts },
-);
-const baseMaps = {
-  'Light grey': L.layerGroup([
-    esri('Canvas/World_Light_Gray_Base', { maxNativeZoom: 16 }),
-    esri('Canvas/World_Light_Gray_Reference', { maxNativeZoom: 16 }),
-  ]),
-  Streets: esri('World_Street_Map'),
-  'Dark grey': L.layerGroup([
-    esri('Canvas/World_Dark_Gray_Base', { maxNativeZoom: 16 }),
-    esri('Canvas/World_Dark_Gray_Reference', { maxNativeZoom: 16 }),
-  ]),
-  Satellite: L.layerGroup([
-    esri('World_Imagery', { attribution: 'Imagery: Esri, Maxar, Earthstar Geographics' }),
-    esri('Reference/World_Boundaries_and_Places'),
-  ]),
-  OpenStreetMap: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: OSM_CREDIT }),
-};
-// Default: Light grey (Dark grey on devices in dark mode). A style the viewer picks is remembered;
-// the key was renamed to 'basemap2' so earlier saved picks (e.g. the broken CARTO ones) are ignored.
-let savedBase = null;
-try { savedBase = localStorage.getItem('basemap2'); } catch { /* storage blocked */ }
-const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-(baseMaps[savedBase] || (prefersDark ? baseMaps['Dark grey'] : baseMaps['Light grey'])).addTo(map);
-L.control.layers(baseMaps, null, { position: 'topright' }).addTo(map);
+// The map loads asynchronously: Google Maps when configured, otherwise the free Esri map (see mapview.js).
+let mapView = null;
 // Which colour scale the dots use depends on how dark the map underneath is.
-const DARK_BASES = new Set(['Dark grey', 'Satellite']);
-let activeBase = baseMaps[savedBase] ? savedBase : (prefersDark ? 'Dark grey' : 'Light grey');
-const colours = () => SPEED_COLOURS[DARK_BASES.has(activeBase) ? 'dark' : 'light'];
-const routeColour = () => (DARK_BASES.has(activeBase) ? '#e2e8f0' : '#334155');
+const colours = () => SPEED_COLOURS[mapView?.isDark() ? 'dark' : 'light'];
+const routeColour = () => (mapView?.isDark() ? '#e2e8f0' : '#334155');
 
-map.on('baselayerchange', (e) => {
-  try { localStorage.setItem('basemap2', e.name); } catch { /* ignore */ }
-  activeBase = e.name;
-  renderLegend();
-  renderSpeedChips(true);
-  routeLayer.eachLayer((l) => l.setStyle?.({ color: routeColour() }));
-  if (results.length) renderMap();
-});
-
-// Speed key in the map's bottom-left corner: one compact row.
-const legend = L.control({ position: 'bottomleft' });
-legend.onAdd = () => {
-  const div = L.DomUtil.create('div', 'legend');
-  L.DomEvent.disableClickPropagation(div);
-  return div;
-};
-legend.addTo(map);
-function renderLegend() {
-  const c = colours();
-  legend.getContainer().innerHTML = SPEED_BANDS.map((b) =>
-    `<span title="${b.range}"><span class="swatch" style="background:${c[b.key]}"></span>${b.label}</span>`).join('');
-}
-renderLegend();
-const routeLayer = L.layerGroup().addTo(map);
-const chargerLayer = L.layerGroup().addTo(map);
-const placeLayer = L.layerGroup().addTo(map);
-const pinLayer = L.layerGroup().addTo(map);     // "You" / start / end markers
 let mode = 'near';                    // 'near' = around a place, 'route' = along a journey
 let currentOrigin = null;             // near mode: where you are
 let fromPoint = null;                 // route mode: start, when set from "My location"
@@ -438,9 +375,44 @@ let lastRoute = null;                 // route mode: { coords, distM, durS }
 let results = [];                     // every matching charger, in the current sort order
 let shownCount = 0;                   // how many are listed (and drawn as numbered pins) so far
 let activeIndex = -1;                 // the result whose card/pin is selected
-let pinMarkers = [];                  // numbered pins, by result index
+let pins = [];                        // "you" / start / end markers currently shown
 let lastWalkM = 0;
 let lastDwell = 0;
+
+function renderLegend() {
+  if (!mapView) return;
+  const c = colours();
+  mapView.setLegend(SPEED_BANDS.map((b) =>
+    `<span title="${b.range}"><span class="swatch" style="background:${c[b.key]}"></span>${b.label}</span>`).join(''));
+}
+
+/** Draw everything currently shown onto the map (after a style change, or when a fallback map replaces it). */
+function redrawMap() {
+  if (!mapView) return;
+  mapView.setRoute(lastRoute ? lastRoute.coords : null, routeColour());
+  mapView.setPins(pins);
+  renderMap();
+  if (activeIndex >= 0 && results[activeIndex]) showFocus(results[activeIndex]);
+}
+
+function attachMapView(view) {
+  mapView = view;
+  document.body.dataset.map = view.provider;
+  mapView.onStyleChange(() => {
+    renderLegend();
+    if ($('speeds').children.length) renderSpeedChips(true);
+    redrawMap();
+    if (results.length) renderResults(lastDwell, false); // card colours follow the map's scale
+  });
+  renderLegend();
+  if ($('speeds').children.length) renderSpeedChips(true);
+  redrawMap();
+}
+
+createMapView($('map'), (fallback) => {
+  attachMapView(fallback);
+  if (results.length) renderResults(lastDwell, true);
+}).then(attachMapView);
 
 const STOP_LABELS = { 20: '20 min stop', 45: '45 min stop', 90: '1½ hour stop', 180: '3+ hour stop' };
 
@@ -504,33 +476,29 @@ function inkFor(hex) {
 
 /** Listed results are numbered pins (matching the cards); the rest are small dots. Colour = speed. */
 function renderMap() {
-  chargerLayer.clearLayers();
-  pinMarkers = [];
+  if (!mapView) return;
   const c = colours();
-  for (let i = results.length - 1; i >= shownCount; i--) {
-    const ch = results[i];
-    L.circleMarker([ch.lat, ch.lon], { radius: 5.5, color: '#ffffff', weight: 1.5, fillColor: c[ch.band], fillOpacity: 0.85 })
-      .bindTooltip(`${escapeHtml(chargerTitle(ch))} · ${ch.effKw ? `${ch.effKw} kW` : 'speed unknown'}`)
-      .on('click', () => focusCharger(i))
-      .addTo(chargerLayer);
-  }
-  for (let i = Math.min(shownCount, results.length) - 1; i >= 0; i--) {
-    const ch = results[i];
+  mapView.setResults(results.map((ch, i) => {
     const fill = c[ch.band];
-    pinMarkers[i] = L.marker([ch.lat, ch.lon], {
-      icon: L.divIcon({
-        className: '',
-        html: `<div class="pin${i === activeIndex ? ' active' : ''}" style="background:${fill};color:${inkFor(fill)}">${i + 1}</div>`,
-        iconSize: [26, 26],
-        iconAnchor: [13, 13],
-      }),
-      zIndexOffset: 1000 - i,
-      keyboard: false,
-    })
-      .bindTooltip(`${i + 1}. ${escapeHtml(chargerTitle(ch))}`, { direction: 'top', offset: [0, -12] })
-      .on('click', () => focusCharger(i))
-      .addTo(chargerLayer);
-  }
+    const listed = i < shownCount;
+    return {
+      lat: ch.lat,
+      lon: ch.lon,
+      colour: fill,
+      ink: inkFor(fill),
+      label: listed ? i + 1 : null,
+      active: i === activeIndex,
+      title: listed
+        ? `${i + 1}. ${chargerTitle(ch)}`
+        : `${chargerTitle(ch)} · ${ch.effKw ? `${ch.effKw} kW` : 'speed unknown'}`,
+    };
+  }), focusCharger);
+}
+
+function showFocus(ch) {
+  mapView?.showFocus(ch, lastWalkM, ch.activities.map((p) => ({
+    lat: p.lat, lon: p.lon, emoji: p.cat.emoji, title: `${p.name || p.cat.label} · ${walkMins(p.dist)} min walk`,
+  })));
 }
 
 /** Short price for a tag, e.g. "£0.59/kWh; other tariffs available" -> "£0.59/kWh". */
@@ -600,7 +568,7 @@ function cardHtml(ch, i, dwell) {
 }
 
 function renderResults(dwell, fit = true) {
-  placeLayer.clearLayers();
+  mapView?.clearFocus();
   const list = $('results');
   list.innerHTML = '';
 
@@ -628,14 +596,12 @@ function renderResults(dwell, fit = true) {
   more.textContent = `Show ${Math.min(PAGE_SIZE, left)} more (${left} left)`;
 
   renderMap();
-  if (!fit) return;
+  if (!fit || !mapView) return;
   if (mode === 'route' && lastRoute) {
-    map.fitBounds(L.latLngBounds(lastRoute.coords), { padding: [30, 30] });
+    mapView.fitPoints(lastRoute.coords, { maxZoom: 15 });
   } else if (results.length) {
     // Frame the best few, not every match, so the top results are readable.
-    const bounds = L.latLngBounds(results.slice(0, 10).map((c) => [c.lat, c.lon]));
-    bounds.extend([currentOrigin.lat, currentOrigin.lon]);
-    map.fitBounds(bounds, { padding: [40, 40], maxZoom: 15 });
+    mapView.fitPoints([...results.slice(0, 10).map((c) => [c.lat, c.lon]), [currentOrigin.lat, currentOrigin.lon]], { maxZoom: 15 });
   }
 }
 
@@ -654,31 +620,16 @@ function focusCharger(i) {
   const cards = document.querySelectorAll('.card');
   cards.forEach((el, j) => el.classList.toggle('active', i === j));
   cards[i].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  pinMarkers.forEach((m, j) => {
-    m.getElement()?.firstElementChild?.classList.toggle('active', i === j);
-    m.setZIndexOffset(i === j ? 5000 : 1000 - j);
-  });
-
-  placeLayer.clearLayers();
-  L.circle([ch.lat, ch.lon], { radius: lastWalkM, color: '#0a7a52', weight: 1.5, dashArray: '4 6', fillOpacity: 0.06, interactive: false }).addTo(placeLayer);
-  for (const p of ch.activities) {
-    L.marker([p.lat, p.lon], {
-      icon: L.divIcon({ className: '', html: `<div class="poi">${p.cat.emoji}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }),
-      keyboard: false,
-    })
-      .bindTooltip(`${escapeHtml(p.name || p.cat.label)} · ${walkMins(p.dist)} min walk`, { direction: 'top', offset: [0, -12] })
-      .addTo(placeLayer);
-  }
-  map.setView([ch.lat, ch.lon], 16);
+  if (!mapView) return;
+  mapView.setActive(i);
+  showFocus(ch);
+  mapView.setView(ch.lat, ch.lon, 16);
 }
-
-const youIcon = L.divIcon({ className: '', html: '<div class="you"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
-const endIcon = (label) => L.divIcon({ className: '', html: `<div class="endpoint">${label}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] });
 
 function setOrigin(origin) {
   currentOrigin = origin;
-  pinLayer.clearLayers();
-  L.marker([origin.lat, origin.lon], { icon: youIcon, keyboard: false, zIndexOffset: -100 }).bindTooltip('You').addTo(pinLayer);
+  pins = [{ lat: origin.lat, lon: origin.lon, kind: 'you', title: 'You' }];
+  mapView?.setPins(pins);
 }
 
 /** After a search: fold the form into a one-line summary so the results get the space. */
@@ -719,10 +670,9 @@ function setMode(m) {
   shownCount = 0;
   activeIndex = -1;
   lastRoute = null;
-  routeLayer.clearLayers();
-  chargerLayer.clearLayers();
-  placeLayer.clearLayers();
-  pinLayer.clearLayers();
+  pins = [];
+  redrawMap();
+  mapView?.clearFocus();
   $('results').innerHTML = '';
   $('results-head').hidden = true;
   $('more').hidden = true;
@@ -805,11 +755,12 @@ async function searchRoute(filters, labels) {
 
   setStatus('Planning the route…', 'loading');
   lastRoute = await getRoute(from, to);
-  routeLayer.clearLayers();
-  L.polyline(lastRoute.coords, { color: routeColour(), weight: 5, opacity: 0.55 }).addTo(routeLayer);
-  pinLayer.clearLayers();
-  L.marker([from.lat, from.lon], { icon: endIcon('A'), keyboard: false }).bindTooltip('Start').addTo(pinLayer);
-  L.marker([to.lat, to.lon], { icon: endIcon('B'), keyboard: false }).bindTooltip('Destination').addTo(pinLayer);
+  pins = [
+    { lat: from.lat, lon: from.lon, kind: 'A', title: 'Start' },
+    { lat: to.lat, lon: to.lon, kind: 'B', title: 'Destination' },
+  ];
+  mapView?.setRoute(lastRoute.coords, routeColour());
+  mapView?.setPins(pins);
 
   setStatus('Loading chargers along the route…', 'loading');
   const corridorM = +$('corridor').value;
@@ -847,7 +798,7 @@ $('locate').addEventListener('click', () => {
     (pos) => {
       setOrigin({ lat: pos.coords.latitude, lon: pos.coords.longitude });
       $('place').value = 'My location';
-      map.setView([pos.coords.latitude, pos.coords.longitude], 13);
+      mapView?.setView(pos.coords.latitude, pos.coords.longitude, 13);
       search();
     },
     (err) => setStatus(`Couldn't get your location: ${err.message}`, true),
