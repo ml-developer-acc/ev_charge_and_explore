@@ -2,119 +2,159 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Charge &amp; Explore</title>
+  <meta name="description" content="Find a UK EV charger with something worth doing nearby while you charge.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <h1>⚡ Charge &amp; Explore</h1>
-    <p class="tagline">Find a charger with something worth doing while you wait.</p>
-  </header>
-
-  <main>
+  <div class="app">
     <aside id="panel">
-      <form id="search">
+      <header class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="var(--accent)"/>
+          <path d="M17.5 5 9 18h6l-1.5 9L22 14h-6l1.5-9Z" fill="#fff"/>
+        </svg>
+        <div>
+          <h1>Charge &amp; Explore</h1>
+          <p class="tagline">Chargers with something worth doing nearby</p>
+        </div>
+      </header>
+
+      <!-- Shown after a search instead of the full form -->
+      <div id="summary" class="summary" hidden>
+        <div class="summary-text" id="summary-text"></div>
+        <button type="button" id="edit" class="ghost">Edit</button>
+      </div>
+
+      <form id="search" class="search">
         <div class="modes" role="tablist" aria-label="Search type">
           <button type="button" role="tab" id="mode-near" aria-selected="true">Near a place</button>
           <button type="button" role="tab" id="mode-route" aria-selected="false">On a journey</button>
         </div>
 
-        <label class="field" id="near-fields">
-          <span>Where are you?</span>
-          <div class="row">
-            <input id="place" type="text" placeholder="UK town, postcode or address" autocomplete="off">
-            <button type="button" id="locate" title="Use my location">📍</button>
+        <div class="field" id="near-fields">
+          <label for="place">Where are you?</label>
+          <div class="input-row">
+            <input id="place" type="text" placeholder="Town, postcode or address" autocomplete="off" enterkeyhint="search">
+            <button type="button" id="locate" class="icon-btn" title="Use my location" aria-label="Use my location">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 3h-2.07A7 7 0 0 0 13 5.07V3h-2v2.07A7 7 0 0 0 5.07 11H3v2h2.07A7 7 0 0 0 11 18.93V21h2v-2.07A7 7 0 0 0 18.93 13H21v-2Zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z"/></svg>
+            </button>
           </div>
-        </label>
+        </div>
 
         <div id="route-fields" hidden>
-          <label class="field">
-            <span>From</span>
-            <div class="row">
+          <div class="field">
+            <label for="from">From</label>
+            <div class="input-row">
               <input id="from" type="text" placeholder="Start: town, postcode or address" autocomplete="off">
-              <button type="button" id="locate-from" title="Start from my location">📍</button>
+              <button type="button" id="locate-from" class="icon-btn" title="Start from my location" aria-label="Start from my location">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9 3h-2.07A7 7 0 0 0 13 5.07V3h-2v2.07A7 7 0 0 0 5.07 11H3v2h2.07A7 7 0 0 0 11 18.93V21h2v-2.07A7 7 0 0 0 18.93 13H21v-2Zm-9 6a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z"/></svg>
+              </button>
             </div>
-          </label>
-          <label class="field">
-            <span>To</span>
-            <input id="to" type="text" placeholder="Destination" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>When do you want to stop?</span>
+          </div>
+          <div class="field">
+            <label for="to">To</label>
+            <input id="to" type="text" placeholder="Destination" autocomplete="off" enterkeyhint="search">
+          </div>
+          <div class="field">
+            <label for="stop-at">Stop</label>
             <select id="stop-at">
               <option value="0.3-0.7" selected>Around halfway</option>
               <option value="0.1-0.45">Early in the journey</option>
               <option value="0.55-0.9">Later in the journey</option>
               <option value="0-1">Anywhere along the way</option>
             </select>
-          </label>
+          </div>
         </div>
 
-        <label class="field">
-          <span>How long will you stop?</span>
+        <div class="field">
+          <label for="dwell">Stopping for</label>
           <select id="dwell">
-            <option value="20">~20 min (quick top-up)</option>
-            <option value="45" selected>~45 min</option>
-            <option value="90">~1.5 hours</option>
-            <option value="180">3+ hours</option>
+            <option value="20">About 20 minutes (quick top-up)</option>
+            <option value="45" selected>About 45 minutes</option>
+            <option value="90">About 1½ hours</option>
+            <option value="180">3 hours or more</option>
           </select>
-        </label>
+        </div>
 
         <fieldset class="field">
-          <span>What do you want to do?</span>
+          <legend>While you charge</legend>
           <div id="activities" class="chips"></div>
         </fieldset>
 
-        <fieldset class="field">
-          <span>Charger speed</span>
-          <div id="speeds" class="chips"></div>
-        </fieldset>
+        <details id="filters" class="filters">
+          <summary>
+            <span>Filters</span>
+            <span id="filter-count" class="badge" hidden></span>
+            <span class="hint" id="filter-hint"></span>
+          </summary>
+          <div class="filters-body">
+            <fieldset class="field">
+              <legend>Charger speed</legend>
+              <div id="speeds" class="chips"></div>
+            </fieldset>
 
-        <fieldset class="field">
-          <span>Connector <em class="hint">(any if none picked)</em></span>
-          <div id="connectors" class="chips"></div>
-        </fieldset>
+            <fieldset class="field">
+              <legend>Connector <span class="hint">· any if none picked</span></legend>
+              <div id="connectors" class="chips"></div>
+            </fieldset>
 
-        <div class="field row-wrap">
-          <label class="field inline" id="radius-field">
-            <span>Search within</span>
-            <select id="radius">
-              <option value="5000">5 km</option>
-              <option value="10000" selected>10 km</option>
-              <option value="25000">25 km</option>
-            </select>
-          </label>
-          <label class="field inline" id="corridor-field" hidden>
-            <span>Off the route by up to</span>
-            <select id="corridor">
-              <option value="1000">1 km</option>
-              <option value="3000" selected>3 km</option>
-              <option value="8000">8 km</option>
-            </select>
-          </label>
-          <label class="check"><input type="checkbox" id="toilets"> Toilets nearby</label>
-        </div>
+            <div class="field-row">
+              <div class="field" id="radius-field">
+                <label for="radius">Search within</label>
+                <select id="radius">
+                  <option value="5000">5 km</option>
+                  <option value="10000" selected>10 km</option>
+                  <option value="25000">25 km</option>
+                </select>
+              </div>
+              <div class="field" id="corridor-field" hidden>
+                <label for="corridor">Detour up to</label>
+                <select id="corridor">
+                  <option value="1000">1 km off route</option>
+                  <option value="3000" selected>3 km off route</option>
+                  <option value="8000">8 km off route</option>
+                </select>
+              </div>
+              <label class="check"><input type="checkbox" id="toilets"> Toilets nearby</label>
+            </div>
+          </div>
+        </details>
 
-        <button type="submit" id="go">Find chargers</button>
+        <button type="submit" id="go" class="primary">Find chargers</button>
       </form>
 
       <div id="status" role="status"></div>
-      <label class="check sort" id="sort-field" hidden>
-        Sort
-        <select id="sort">
-          <option value="best" selected>Best match</option>
-          <option value="journey">In journey order</option>
-        </select>
-      </label>
+
+      <div class="results-head" id="results-head" hidden>
+        <h2 id="count"></h2>
+        <label class="sort" id="sort-field" hidden>
+          <span class="visually-hidden">Sort</span>
+          <select id="sort">
+            <option value="best" selected>Best match</option>
+            <option value="journey">Journey order</option>
+          </select>
+        </label>
+      </div>
       <ol id="results"></ol>
-      <button type="button" id="more" hidden>Show more</button>
-      <p id="updated" class="meta"></p>
+      <button type="button" id="more" class="ghost wide" hidden>Show more</button>
+
+      <footer class="credits">
+        <p id="updated"></p>
+        <details>
+          <summary>Data sources</summary>
+          <p id="sources"></p>
+        </details>
+      </footer>
     </aside>
 
-    <div id="map"></div>
-  </main>
+    <div id="map" aria-label="Map of chargers"></div>
+  </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
   <script src="app.js"></script>

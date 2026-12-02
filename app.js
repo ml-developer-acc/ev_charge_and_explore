@@ -86,18 +86,16 @@ function ago(ms) {
   return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
 }
 
-function liveHtml(l) {
+function liveTag(l) {
+  if (!l) return '';
   const total = l.free + l.inUse + l.down + l.unknown;
   const stale = !l.updated || Date.now() - l.updated > 3 * 3600 * 1000;
-  const state = l.free > 0 ? 'free' : l.inUse > 0 ? 'busy' : 'down';
-  const parts = [
-    `<strong>${l.free} of ${total} free</strong>`,
-    l.inUse ? `${l.inUse} in use` : null,
-    l.down ? `${l.down} out of order` : null,
-    l.updated ? `updated ${ago(l.updated)}` : null,
-  ].filter(Boolean);
-  return `<span class="live-dot ${state}" aria-hidden="true"></span>Live: ${parts.join(' · ')}`
-    + `${stale ? ' <span class="hint">(may be out of date)</span>' : ''} <span class="hint">· ${escapeHtml(l.operator)}</span>`;
+  const cls = stale ? 'live-stale' : l.free > 0 ? 'live-free' : l.inUse > 0 ? 'live-busy' : 'live-down';
+  const text = l.free > 0 ? `${l.free} of ${total} free` : l.inUse > 0 ? `All ${total} in use` : 'Out of order';
+  const title = [`Live from ${l.operator}`, l.inUse ? `${l.inUse} in use` : null, l.down ? `${l.down} out of order` : null,
+    l.updated ? `updated ${ago(l.updated)}` : null, stale ? 'may be out of date' : null].filter(Boolean).join(' · ');
+  return `<span class="tag ${cls}" title="${escapeHtml(title)}"><span class="live-dot" aria-hidden="true"></span>`
+    + `<strong>${text}</strong>${l.updated ? ` · ${ago(l.updated)}` : ''}</span>`;
 }
 
 function speedBand(kw) {
@@ -350,6 +348,10 @@ function rankChargers(chargers, opts) {
     }
     score *= 1 + 0.25 * (Object.keys(perCat).length - 1);
     score /= 1 + ch.detourM / detourScale;
+    // How much charge you'd get in the stop matters too: a slow charger on a short stop adds little range.
+    // Full credit at 20 kWh or more (~70 miles); unknown speed gets a middling score.
+    const kwh = m.effKw ? m.effKw * dwell / 60 : null;
+    score *= kwh == null ? 0.8 : 0.55 + 0.45 * Math.min(1, kwh / 20);
 
     scored.push({ ...ch, ...m, activities, perCat, hasToilets, score });
   }
@@ -360,12 +362,15 @@ function rankChargers(chargers, opts) {
 // ---------------------------------------------------------------------------
 // Map + UI
 // ---------------------------------------------------------------------------
-const map = L.map('map', { preferCanvas: true }).setView([54.5, -3], 6); // canvas copes with thousands of dots
+// Canvas copes with thousands of dots. On touch screens people pinch to zoom, so the +/- buttons are left off there.
+const isTouch = window.matchMedia?.('(pointer: coarse)').matches;
+const map = L.map('map', { preferCanvas: true, zoomControl: !isTouch }).setView([54.5, -3], 6);
+map.attributionControl.setPrefix('<a href="https://leafletjs.com">Leaflet</a>');
 // Base maps: Esri tiles (no key needed; checked Nov 2026 by looking at the actual tiles; CARTO
 // started returning "API key required" images) plus the standard OSM style.
 // The grey "Canvas" styles carry no labels, so each is paired with its matching label layer.
-const OSM_CREDIT = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-const ESRI_CREDIT = 'Powered by <a href="https://www.esri.com">Esri</a> | Sources: Esri, HERE, Garmin, USGS, ' + OSM_CREDIT;
+const OSM_CREDIT = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+const ESRI_CREDIT = 'Powered by <a href="https://www.esri.com">Esri</a> · Esri, HERE, Garmin, ' + OSM_CREDIT;
 const esri = (service, opts = {}) => L.tileLayer(
   `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/{z}/{y}/{x}`,
   { maxZoom: 19, maxNativeZoom: 19, attribution: ESRI_CREDIT, ...opts },
@@ -408,7 +413,7 @@ map.on('baselayerchange', (e) => {
   if (results.length) renderMap();
 });
 
-// Speed key in the map's bottom-left corner.
+// Speed key in the map's bottom-left corner: one compact row.
 const legend = L.control({ position: 'bottomleft' });
 legend.onAdd = () => {
   const div = L.DomUtil.create('div', 'legend');
@@ -418,8 +423,8 @@ legend.onAdd = () => {
 legend.addTo(map);
 function renderLegend() {
   const c = colours();
-  legend.getContainer().innerHTML = '<strong>Charger speed</strong>' + SPEED_BANDS.map((b) =>
-    `<div><span class="swatch" style="background:${c[b.key]}"></span>${b.label} <span class="hint">${b.range}</span></div>`).join('');
+  legend.getContainer().innerHTML = SPEED_BANDS.map((b) =>
+    `<span title="${b.range}"><span class="swatch" style="background:${c[b.key]}"></span>${b.label}</span>`).join('');
 }
 renderLegend();
 const routeLayer = L.layerGroup().addTo(map);
@@ -431,9 +436,13 @@ let currentOrigin = null;             // near mode: where you are
 let fromPoint = null;                 // route mode: start, when set from "My location"
 let lastRoute = null;                 // route mode: { coords, distM, durS }
 let results = [];                     // every matching charger, in the current sort order
-let shownCount = 0;                   // how many are listed (and drawn large) so far
+let shownCount = 0;                   // how many are listed (and drawn as numbered pins) so far
+let activeIndex = -1;                 // the result whose card/pin is selected
+let pinMarkers = [];                  // numbered pins, by result index
 let lastWalkM = 0;
 let lastDwell = 0;
+
+const STOP_LABELS = { 20: '20 min stop', 45: '45 min stop', 90: '1½ hour stop', 180: '3+ hour stop' };
 
 function renderChips() {
   $('activities').innerHTML = ACTIVITIES.map((c, i) => `
@@ -458,84 +467,148 @@ function setSpeeds(keys) {
   document.querySelectorAll('#speeds input').forEach((el) => { el.checked = keys.has(el.value); });
 }
 
-function setStatus(msg, isError = false) {
+/** kind: true = error, 'loading' = in progress, otherwise a plain note. */
+function setStatus(msg, kind) {
   $('status').textContent = msg;
-  $('status').className = isError ? 'error' : '';
+  $('status').className = kind === true ? 'error' : (kind || '');
+}
+
+/** Filters badge: how many filters differ from the defaults for this mode, and what they are. */
+function updateFilterBadge() {
+  const defaults = mode === 'route' ? JOURNEY_SPEEDS : new Set(SPEED_BANDS.map((b) => b.key));
+  const sp = checkedValues('speeds');
+  const cx = checkedValues('connectors');
+  const sameSpeeds = sp.size === defaults.size && [...defaults].every((k) => sp.has(k));
+  const parts = [];
+  if (!sameSpeeds) parts.push(SPEED_BANDS.filter((b) => sp.has(b.key)).map((b) => b.label).join(', ') || 'No speeds');
+  if (cx.size) parts.push(CONNECTOR_GROUPS.filter((g) => cx.has(g.key)).map((g) => g.label).join(', '));
+  if ($('toilets').checked) parts.push('Toilets');
+  if (mode === 'near' && $('radius').value !== '10000') parts.push(`Within ${+$('radius').value / 1000} km`);
+  if (mode === 'route' && $('corridor').value !== '3000') parts.push(`${+$('corridor').value / 1000} km detour`);
+  $('filter-count').hidden = !parts.length;
+  $('filter-count').textContent = parts.length;
+  $('filter-hint').textContent = parts.length ? parts.join(' · ') : (mode === 'route' ? 'Rapid & ultra-rapid' : 'All speeds & connectors');
 }
 
 const chargerTitle = (ch) => ch.name || 'EV charger';
 
-/** Every matching charger goes on the map; the ones listed so far are big, the rest small dots. */
+/** Dark or light text, whichever reads on a marker colour. */
+function inkFor(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const lin = [n >> 16, (n >> 8) & 255, n & 255].map((v) => {
+    v /= 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2] > 0.3 ? '#0b1a33' : '#ffffff';
+}
+
+/** Listed results are numbered pins (matching the cards); the rest are small dots. Colour = speed. */
 function renderMap() {
   chargerLayer.clearLayers();
+  pinMarkers = [];
   const c = colours();
-  // Draw the unlisted dots first so the listed (bigger) markers sit on top.
-  // Colour = speed; the white ring keeps overlapping dots apart.
-  for (let i = results.length - 1; i >= 0; i--) {
+  for (let i = results.length - 1; i >= shownCount; i--) {
     const ch = results[i];
-    const listed = i < shownCount;
-    const fill = c[ch.band];
-    L.circleMarker([ch.lat, ch.lon], listed
-      ? { radius: 9, color: '#ffffff', weight: 2, fillColor: fill, fillOpacity: 1 }
-      : { radius: 5.5, color: '#ffffff', weight: 1.5, fillColor: fill, fillOpacity: 0.85 })
-      .bindTooltip(`${i + 1}. ${escapeHtml(chargerTitle(ch))} · ${ch.effKw ? `${ch.effKw} kW` : 'speed unknown'}`)
+    L.circleMarker([ch.lat, ch.lon], { radius: 5.5, color: '#ffffff', weight: 1.5, fillColor: c[ch.band], fillOpacity: 0.85 })
+      .bindTooltip(`${escapeHtml(chargerTitle(ch))} · ${ch.effKw ? `${ch.effKw} kW` : 'speed unknown'}`)
       .on('click', () => focusCharger(i))
       .addTo(chargerLayer);
   }
+  for (let i = Math.min(shownCount, results.length) - 1; i >= 0; i--) {
+    const ch = results[i];
+    const fill = c[ch.band];
+    pinMarkers[i] = L.marker([ch.lat, ch.lon], {
+      icon: L.divIcon({
+        className: '',
+        html: `<div class="pin${i === activeIndex ? ' active' : ''}" style="background:${fill};color:${inkFor(fill)}">${i + 1}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+      }),
+      zIndexOffset: 1000 - i,
+      keyboard: false,
+    })
+      .bindTooltip(`${i + 1}. ${escapeHtml(chargerTitle(ch))}`, { direction: 'top', offset: [0, -12] })
+      .on('click', () => focusCharger(i))
+      .addTo(chargerLayer);
+  }
+}
+
+/** Short price for a tag, e.g. "£0.59/kWh; other tariffs available" -> "£0.59/kWh". */
+function shortCost(cost) {
+  const first = cost.split(/[;,(]/)[0].trim();
+  return first.length > 26 ? `${first.slice(0, 24)}…` : first;
+}
+
+function cardHtml(ch, i, dwell) {
+  const fill = colours()[ch.band];
+  const band = SPEED_BANDS.find((b) => b.key === ch.band);
+  const kwh = ch.effKw ? Math.round(ch.effKw * dwell / 60) : null;
+  const slow = ch.effKw && ch.effKw < 22 && dwell <= 60;
+  const dist = mode === 'route'
+    ? `${Math.round(ch.alongM / 1000)} km in`
+    : `${(ch.distFromYou / 1000).toFixed(1)} km`;
+  const sub = [ch.op, ch.pts ? `${ch.pts} ${ch.pts === 1 ? 'charger' : 'chargers'}` : null].filter(Boolean).join(' · ');
+  const journey = mode === 'route'
+    ? `<p class="journey">About ${formatDuration(lastRoute.durS * ch.alongM / lastRoute.distM)} into the drive · ${(ch.offRouteM / 1000).toFixed(1)} km off route</p>`
+    : '';
+
+  const tags = [
+    `<span class="tag" title="${band.range}"><span class="swatch" style="background:${fill}"></span><strong>${band.label}</strong>${ch.effKw ? ` ${ch.effKw} kW` : ''}</span>`,
+    liveTag(ch.live),
+    ch.fee === 'no' ? '<span class="tag">Free</span>'
+      : ch.cost ? `<span class="tag" title="${escapeHtml(ch.cost)}">${escapeHtml(shortCost(ch.cost))}</span>` : '',
+    ch.acc === 'customers' ? '<span class="tag">Customers only</span>' : '',
+    ch.mem ? '<span class="tag" title="Membership or the operator\'s app needed">App or membership</span>' : '',
+  ].filter(Boolean).join('');
+
+  // Connectors you can use (after the connector filter), each with its own power where known.
+  const plugs = ch.usable.map(([n, kw]) => (kw ? `${n} ${kw} kW` : n)).join(' · ');
+  const detail = [plugs, kwh ? `up to ~${kwh} kWh in ${dwell} min` : null].filter(Boolean).join(' · ');
+
+  const named = ch.activities.filter((p) => p.name);
+  const shown = named.slice(0, 3);
+  const cap = INDEX.perCatCap;
+  const counts = Object.entries(ch.perCat)
+    .map(([k, n]) => `${CATEGORIES.find((x) => x.key === k).emoji} ${n >= cap ? `${cap}+` : n}`)
+    .join(' ') + (ch.hasToilets ? ' 🚻' : '');
+  const places = shown.map((p) =>
+    `<li class="place" title="${escapeHtml(p.cat.label)}">${p.cat.emoji} <b>${escapeHtml(p.name)}</b> <span>${walkMins(p.dist)} min</span></li>`).join('')
+    + `<li class="place more" title="Places within your walk, by type">${counts}</li>`;
+
+  const sourceLink = ch.src === 'ocm'
+    ? `https://openchargemap.org/site/poi/details/${ch.id.slice(3)}`
+    : `https://www.openstreetmap.org/${{ n: 'node', w: 'way', r: 'relation' }[ch.id[0]]}/${ch.id.slice(1)}`;
+
+  return `
+    <div class="card-top">
+      <span class="rank" style="background:${fill};color:${inkFor(fill)}">${i + 1}</span>
+      <div class="card-title">
+        <h3>${escapeHtml(chargerTitle(ch))}</h3>
+        ${sub ? `<p>${escapeHtml(sub)}</p>` : ''}
+      </div>
+      <span class="dist">${dist}</span>
+    </div>
+    ${journey}
+    <div class="tags">${tags}</div>
+    ${detail ? `<p class="detail">${escapeHtml(detail)}</p>` : ''}
+    ${slow ? '<p class="warn">Slow charger: you won\'t add much range in this stop.</p>' : ''}
+    <ul class="places">${places}</ul>
+    <div class="card-actions">
+      <a href="https://www.google.com/maps/dir/?api=1&destination=${ch.lat},${ch.lon}" target="_blank" rel="noopener">Directions ↗</a>
+      <a href="${sourceLink}" target="_blank" rel="noopener">Charger details ↗</a>
+    </div>`;
 }
 
 function renderResults(dwell, fit = true) {
   placeLayer.clearLayers();
   const list = $('results');
   list.innerHTML = '';
-  const cap = INDEX.perCatCap;
 
   results.slice(0, shownCount).forEach((ch, i) => {
-    const title = chargerTitle(ch);
-    const kwh = ch.effKw ? Math.round(ch.effKw * dwell / 60) : null;
-    const slow = ch.effKw && ch.effKw < 22 && dwell <= 60;
-    const bandInfo = SPEED_BANDS.find((b) => b.key === ch.band);
-    const speedPill = `<span class="speed-pill"><span class="swatch" style="background:${colours()[ch.band]}"></span>${bandInfo.label}${ch.effKw ? ` · ${ch.effKw} kW` : ''}</span>`;
-    // Connectors you can use (after the connector filter), each with its own power where known.
-    const plugs = ch.usable.map(([n, kw]) => (kw ? `${n} ${kw} kW` : n)).join(' · ');
-    const counts = Object.entries(ch.perCat)
-      .map(([k, n]) => `${CATEGORIES.find((x) => x.key === k).emoji} ${n >= cap ? `${cap}+` : n}`)
-      .join(' &nbsp; ');
-    const named = ch.activities.filter((p) => p.name).slice(0, 4);
-    const where = mode === 'route'
-      ? `${Math.round(ch.alongM / 1000)} km into the journey (about ${formatDuration(lastRoute.durS * ch.alongM / lastRoute.distM)} of driving) · ${(ch.offRouteM / 1000).toFixed(1)} km off the route`
-      : `${(ch.distFromYou / 1000).toFixed(1)} km away`;
-    const metaBits = [
-      mode === 'route' ? null : where,
-      ch.op,
-      ch.pts ? `${ch.pts} ${ch.pts === 1 ? 'point' : 'points'}` : null,
-      ch.fee === 'no' ? 'free' : null,
-      ch.acc === 'customers' ? 'customers only' : null,
-      ch.mem ? 'membership / app needed' : null,
-    ].filter(Boolean);
-    const sourceLink = ch.src === 'ocm'
-      ? `<a href="https://openchargemap.org/site/poi/details/${ch.id.slice(3)}" target="_blank" rel="noopener">Charger details ↗</a>`
-      : `<a href="https://www.openstreetmap.org/${{ n: 'node', w: 'way', r: 'relation' }[ch.id[0]]}/${ch.id.slice(1)}" target="_blank" rel="noopener">Charger details ↗</a>`;
-
     const li = document.createElement('li');
-    li.className = 'card';
-    li.innerHTML = `
-      <h3>${i + 1}. ${escapeHtml(title)}</h3>
-      ${mode === 'route' ? `<div class="journey">${escapeHtml(where)}</div>` : ''}
-      <div>${speedPill}${plugs ? ` <span class="meta">· ${escapeHtml(plugs)}</span>` : ''}</div>
-      ${ch.live ? `<div class="live">${liveHtml(ch.live)}</div>` : ''}
-      <div class="meta">${escapeHtml(metaBits.join(' · '))}</div>
-      ${ch.cost && ch.fee !== 'no' ? `<div class="meta">Cost: ${escapeHtml(ch.cost)}</div>` : ''}
-      ${kwh ? `<div class="meta">Up to ~${kwh} kWh in ${dwell} min (car's own limit may be lower)</div>` : ''}
-      ${slow ? `<div class="warn">Slow charger: you won't get much range in this time.</div>` : ''}
-      <div class="counts">${counts}${ch.hasToilets ? ' &nbsp; 🚻' : ''}</div>
-      ${named.length ? `<ul class="places">${named.map((p) =>
-        `<li>${p.cat.emoji} ${escapeHtml(p.name)} <span class="meta">· ${walkMins(p.dist)} min walk</span></li>`).join('')}</ul>` : ''}
-      <div class="links">
-        <a href="https://www.google.com/maps/dir/?api=1&destination=${ch.lat},${ch.lon}" target="_blank" rel="noopener">Directions ↗</a>
-        ${sourceLink}
-      </div>`;
-    li.addEventListener('click', (e) => { if (e.target.tagName !== 'A') focusCharger(i); });
+    li.className = `card${i === activeIndex ? ' active' : ''}`;
+    li.innerHTML = cardHtml(ch, i, dwell);
+    li.addEventListener('click', (e) => { if (!e.target.closest('a')) focusCharger(i); });
     list.appendChild(li);
   });
 
@@ -547,6 +620,8 @@ function renderResults(dwell, fit = true) {
     });
   }
 
+  $('results-head').hidden = !results.length;
+  $('count').innerHTML = `${results.length} ${results.length === 1 ? 'charger' : 'chargers'} <span>· ${mode === 'route' && $('sort').value === 'journey' ? 'in journey order' : 'best first'}</span>`;
   const more = $('more');
   const left = results.length - shownCount;
   more.hidden = left <= 0;
@@ -557,9 +632,10 @@ function renderResults(dwell, fit = true) {
   if (mode === 'route' && lastRoute) {
     map.fitBounds(L.latLngBounds(lastRoute.coords), { padding: [30, 30] });
   } else if (results.length) {
-    const bounds = L.latLngBounds(results.map((c) => [c.lat, c.lon]));
+    // Frame the best few, not every match, so the top results are readable.
+    const bounds = L.latLngBounds(results.slice(0, 10).map((c) => [c.lat, c.lon]));
     bounds.extend([currentOrigin.lat, currentOrigin.lon]);
-    map.fitBounds(bounds, { padding: [30, 30] });
+    map.fitBounds(bounds, { padding: [40, 40], maxZoom: 15 });
   }
 }
 
@@ -573,27 +649,49 @@ function focusCharger(i) {
     shownCount = Math.ceil((i + 1) / PAGE_SIZE) * PAGE_SIZE;
     renderResults(lastDwell, false);
   }
+  activeIndex = i;
   const ch = results[i];
   const cards = document.querySelectorAll('.card');
   cards.forEach((el, j) => el.classList.toggle('active', i === j));
   cards[i].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  pinMarkers.forEach((m, j) => {
+    m.getElement()?.firstElementChild?.classList.toggle('active', i === j);
+    m.setZIndexOffset(i === j ? 5000 : 1000 - j);
+  });
 
   placeLayer.clearLayers();
-  L.circle([ch.lat, ch.lon], { radius: lastWalkM, color: '#0b8a5f', weight: 1, fillOpacity: 0.05 }).addTo(placeLayer);
+  L.circle([ch.lat, ch.lon], { radius: lastWalkM, color: '#0a7a52', weight: 1.5, dashArray: '4 6', fillOpacity: 0.06, interactive: false }).addTo(placeLayer);
   for (const p of ch.activities) {
     L.marker([p.lat, p.lon], {
-      icon: L.divIcon({ className: '', html: `<div style="font-size:18px">${p.cat.emoji}</div>`, iconSize: [20, 20], iconAnchor: [10, 10] }),
+      icon: L.divIcon({ className: '', html: `<div class="poi">${p.cat.emoji}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }),
+      keyboard: false,
     })
-      .bindTooltip(`${escapeHtml(p.name || p.cat.label)} · ${walkMins(p.dist)} min walk`)
+      .bindTooltip(`${escapeHtml(p.name || p.cat.label)} · ${walkMins(p.dist)} min walk`, { direction: 'top', offset: [0, -12] })
       .addTo(placeLayer);
   }
   map.setView([ch.lat, ch.lon], 16);
 }
 
+const youIcon = L.divIcon({ className: '', html: '<div class="you"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
+const endIcon = (label) => L.divIcon({ className: '', html: `<div class="endpoint">${label}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] });
+
 function setOrigin(origin) {
   currentOrigin = origin;
   pinLayer.clearLayers();
-  L.marker([origin.lat, origin.lon]).bindTooltip('You').addTo(pinLayer);
+  L.marker([origin.lat, origin.lon], { icon: youIcon, keyboard: false, zIndexOffset: -100 }).bindTooltip('You').addTo(pinLayer);
+}
+
+/** After a search: fold the form into a one-line summary so the results get the space. */
+function showSummary(title, detail) {
+  $('summary-text').innerHTML = `<strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span>`;
+  $('summary').hidden = false;
+  $('search').hidden = true;
+}
+function showForm() {
+  $('summary').hidden = true;
+  $('search').hidden = false;
+  $('panel').scrollTo({ top: 0, behavior: 'smooth' });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 let speedsBeforeRoute = null;
@@ -619,14 +717,17 @@ function setMode(m) {
   // Clear the other mode's results so the map never mixes the two.
   results = [];
   shownCount = 0;
+  activeIndex = -1;
   lastRoute = null;
   routeLayer.clearLayers();
   chargerLayer.clearLayers();
   placeLayer.clearLayers();
   pinLayer.clearLayers();
   $('results').innerHTML = '';
+  $('results-head').hidden = true;
   $('more').hidden = true;
   setStatus('');
+  updateFilterBadge();
   if (m === 'near' && currentOrigin) setOrigin(currentOrigin);
 }
 
@@ -635,15 +736,19 @@ async function search(e) {
   if (!INDEX) return setStatus('No charger data found. Build it first: python3 scripts/build_data.py <file.osm.pbf> data', true);
 
   const selectedKeys = new Set([...document.querySelectorAll('#activities input:checked')].map((el) => el.value));
-  if (!selectedKeys.size) return setStatus('Pick at least one activity.', true);
+  if (!selectedKeys.size) return setStatus('Pick at least one thing to do while you charge.', true);
 
   const dwell = +$('dwell').value;
   const walkM = walkRadiusMeters(dwell);
   const speeds = checkedValues('speeds');
-  if (!speeds.size) return setStatus('Pick at least one charger speed.', true);
+  if (!speeds.size) {
+    $('filters').open = true;
+    return setStatus('Pick at least one charger speed in Filters.', true);
+  }
   const filters = { walkM, dwell, selectedKeys, speeds, groups: checkedValues('connectors'), needToilets: $('toilets').checked };
-  const labels = ACTIVITIES.filter((c) => selectedKeys.has(c.key)).map((c) => c.label.toLowerCase()).join(' / ');
+  const labels = ACTIVITIES.filter((c) => selectedKeys.has(c.key)).map((c) => c.label.toLowerCase()).join(', ');
   $('go').disabled = true;
+  activeIndex = -1;
 
   try {
     if (mode === 'route') {
@@ -661,12 +766,12 @@ async function search(e) {
 async function searchNear(filters, labels) {
   const placeText = $('place').value.trim();
   if (placeText && placeText !== 'My location') {
-    setStatus('Finding place…');
+    setStatus('Finding place…', 'loading');
     setOrigin(await geocode(placeText));
   }
-  if (!currentOrigin) throw new Error('Enter a place or tap 📍 to use your location.');
+  if (!currentOrigin) throw new Error('Enter a place, or use the location button to search around you.');
 
-  setStatus('Loading chargers…');
+  setStatus('Loading chargers…', 'loading');
   const chargers = (await chargersNear(currentOrigin, +$('radius').value))
     .map((c) => ({ ...c, detourM: c.distFromYou }));
   results = rankChargers(chargers, { ...filters, detourScale: 20000 }); // gentle penalty for distance from you
@@ -676,34 +781,37 @@ async function searchNear(filters, labels) {
   renderResults(filters.dwell);
 
   const walk = walkMins(filters.walkM);
-  setStatus(results.length
-    ? `${results.length} of ${chargers.length} chargers nearby have ${labels} within a ${walk}-min walk. Best first; all are on the map.`
-    : chargers.length
-      ? `${chargers.length} chargers nearby, but none with that within a ${walk}-min walk. Try a longer stop or more activities.`
-      : 'No chargers found in this area. Try a bigger search area.');
+  if (results.length) {
+    showSummary(placeText || 'Your location', `${STOP_LABELS[filters.dwell]} · ${labels}`);
+    setStatus(`With ${labels} within a ${walk}-minute walk. Every match is on the map.`);
+  } else {
+    setStatus(chargers.length
+      ? `${chargers.length} chargers nearby, but none with ${labels} within a ${walk}-minute walk. Try a longer stop, more activities or fewer filters.`
+      : 'No chargers found in this area. Try a bigger search area in Filters.');
+  }
 }
 
 async function searchRoute(filters, labels) {
   const fromText = $('from').value.trim();
   const toText = $('to').value.trim();
-  if (!fromText && !fromPoint) throw new Error('Enter where you\'re starting from, or tap 📍 to use your location.');
+  if (!fromText && !fromPoint) throw new Error('Enter where you\'re starting from, or use the location button.');
   if (!toText) throw new Error('Enter where you\'re going.');
 
-  setStatus('Finding places…');
+  setStatus('Finding places…', 'loading');
   const [from, to] = await Promise.all([
     fromPoint && fromText === 'My location' ? fromPoint : geocode(fromText),
     geocode(toText),
   ]);
 
-  setStatus('Planning the route…');
+  setStatus('Planning the route…', 'loading');
   lastRoute = await getRoute(from, to);
   routeLayer.clearLayers();
   L.polyline(lastRoute.coords, { color: routeColour(), weight: 5, opacity: 0.55 }).addTo(routeLayer);
   pinLayer.clearLayers();
-  L.marker([from.lat, from.lon]).bindTooltip('Start').addTo(pinLayer);
-  L.marker([to.lat, to.lon]).bindTooltip('Destination').addTo(pinLayer);
+  L.marker([from.lat, from.lon], { icon: endIcon('A'), keyboard: false }).bindTooltip('Start').addTo(pinLayer);
+  L.marker([to.lat, to.lon], { icon: endIcon('B'), keyboard: false }).bindTooltip('Destination').addTo(pinLayer);
 
-  setStatus('Loading chargers along the route…');
+  setStatus('Loading chargers along the route…', 'loading');
   const corridorM = +$('corridor').value;
   // Only the part of the journey where you want to stop (as fractions of the route's length).
   const [startFrac, endFrac] = $('stop-at').value.split('-').map(Number);
@@ -720,21 +828,21 @@ async function searchRoute(filters, labels) {
   $('sort-field').hidden = !results.length;
   renderResults(filters.dwell);
 
-  const trip = `${Math.round(lastRoute.distM / 1000)} km, about ${formatDuration(lastRoute.durS)} of driving`;
-  const span = endFrac - startFrac < 1
-    ? ` between ${Math.round(fromM / 1000)} and ${Math.round(toM / 1000)} km (${stopWhen})`
-    : '';
-  const walk = walkMins(filters.walkM);
-  setStatus(results.length
-    ? `Your route: ${trip}. ${results.length} of ${chargers.length} chargers within ${corridorM / 1000} km of it${span} have ${labels} within a ${walk}-min walk. All are on the map.`
-    : chargers.length
-      ? `Your route: ${trip}. ${chargers.length} chargers within ${corridorM / 1000} km of it${span}, but none match. Try a longer stop, more activities, a wider detour, or more charger speeds or connectors.`
-      : `Your route: ${trip}. No chargers within ${corridorM / 1000} km of it${span}. Try a wider detour or a different stopping point.`);
+  const trip = `${Math.round(lastRoute.distM / 1000)} km, about ${formatDuration(lastRoute.durS)}`;
+  const span = endFrac - startFrac < 1 ? ` (${Math.round(fromM / 1000)}–${Math.round(toM / 1000)} km in)` : '';
+  if (results.length) {
+    showSummary(`${fromText || 'My location'} → ${toText}`, `${trip} · stopping ${stopWhen} · ${STOP_LABELS[filters.dwell]}`);
+    setStatus(`Stops ${stopWhen}${span}, within ${corridorM / 1000} km of the route, with ${labels} nearby.`);
+  } else {
+    setStatus(chargers.length
+      ? `Your route is ${trip}. ${chargers.length} chargers ${stopWhen}${span}, but none match. Try a longer stop, more activities, a wider detour or fewer filters.`
+      : `Your route is ${trip}. No chargers within ${corridorM / 1000} km of it ${stopWhen}${span}. Try a wider detour or a different stopping point.`);
+  }
 }
 
 $('locate').addEventListener('click', () => {
   if (!navigator.geolocation) return setStatus('Location is not available in this browser.', true);
-  setStatus('Getting your location…');
+  setStatus('Getting your location…', 'loading');
   navigator.geolocation.getCurrentPosition(
     (pos) => {
       setOrigin({ lat: pos.coords.latitude, lon: pos.coords.longitude });
@@ -748,7 +856,7 @@ $('locate').addEventListener('click', () => {
 });
 $('locate-from').addEventListener('click', () => {
   if (!navigator.geolocation) return setStatus('Location is not available in this browser.', true);
-  setStatus('Getting your location…');
+  setStatus('Getting your location…', 'loading');
   navigator.geolocation.getCurrentPosition(
     (pos) => {
       fromPoint = { lat: pos.coords.latitude, lon: pos.coords.longitude };
@@ -766,9 +874,12 @@ $('mode-near').addEventListener('click', () => setMode('near'));
 $('mode-route').addEventListener('click', () => setMode('route'));
 $('sort').addEventListener('change', () => {
   applySort();
+  activeIndex = -1;
   renderResults(lastDwell, false);
 });
 $('search').addEventListener('submit', search);
+$('edit').addEventListener('click', showForm);
+$('filters').addEventListener('change', updateFilterBadge);
 $('more').addEventListener('click', () => {
   shownCount += PAGE_SIZE;
   renderResults(lastDwell, false);
@@ -777,11 +888,15 @@ $('more').addEventListener('click', () => {
 loadMeta()
   .then(() => {
     renderChips();
+    updateFilterBadge();
     if (INDEX) {
       const credits = (INDEX.attribution || [{ name: 'OpenStreetMap contributors', licence: 'ODbL 1.0' }])
         .map((a) => `${a.name}${a.licence ? ` (${a.licence.length > 60 ? `${a.licence.slice(0, 57)}…` : a.licence})` : ''}`);
-      $('updated').textContent = `${INDEX.chargers.toLocaleString()} UK charger sites, updated ${INDEX.built.slice(0, 10)}. `
-        + `Data: ${credits.join('; ')}. Places: OpenStreetMap contributors.`;
+      const built = new Date(INDEX.built.replace('Z', ':00Z'));
+      $('updated').textContent = `${INDEX.chargers.toLocaleString()} UK charger sites · updated `
+        + built.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+      $('sources').textContent = `Chargers: ${credits.join('; ')}. Places: OpenStreetMap contributors (ODbL 1.0). `
+        + 'Live status: MFG EV Power and Clenergy EV open data (Public Charge Point Regulations 2023).';
     }
   })
   .catch((err) => setStatus(`Couldn't load the app data: ${err.message}`, true));
