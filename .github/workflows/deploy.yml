@@ -5,6 +5,9 @@ name: Build data and deploy
 on:
   push:
     branches: [main]
+    paths-ignore:            # the live-status Worker deploys separately (worker.yml)
+      - 'worker/**'
+      - '.github/workflows/worker.yml'
   schedule:
     - cron: '0 4 * * 1'   # Mondays 04:00 UTC
   workflow_dispatch:

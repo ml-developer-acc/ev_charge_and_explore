@@ -29,6 +29,77 @@ const CONNECTOR_GROUPS = [
   { key: 'plug',    label: '3-pin plug', names: ['3-pin plug'] },
 ];
 
+// ---------------------------------------------------------------------------
+// Live availability (Cloudflare Worker in worker/, fed by operators' open data)
+// ---------------------------------------------------------------------------
+const LIVE_API = 'https://charge-and-explore-status.charge-and-explore.workers.dev';
+const LIVE_FEEDS = [
+  { feed: 'mfg',      match: /\bmfg\b|motor fuel|ev ?power/i },
+  { feed: 'clenergy', match: /clenergy/i },
+];
+// Chargers clearly labelled as another network never borrow a feed's status, even when they sit at the
+// same site (e.g. GeniePoint in a Morrisons car park next to MFG's chargers on the Morrisons forecourt).
+const OTHER_NETWORKS = /geniepoint|equans|tesla|instavolt|gridserve|ionity|osprey|bp ?pulse|shell|ubitricity|pod ?point|char\.?gy|source london|connected kerb|be\.?ev|believ|fastned|evyve|zapgo|blink|chargepoint|swarco|chargeplace|allego|evolt|raw charging|sainsbury|tesco|esb|mer\b|wattif|vend ?electric|liberty charge|first bus|roam/i;
+const LIVE_REFRESH_MS = 60 * 1000;
+const liveCache = new Map();            // feed -> { at, promise }
+
+function loadLiveFeed(feed) {
+  const hit = liveCache.get(feed);
+  if (hit && Date.now() - hit.at < LIVE_REFRESH_MS) return hit.promise;
+  const promise = fetchJson(`${LIVE_API}/status/${feed}`)
+    .then((d) => d.locations.map(([lat, lon, free, inUse, down, unknown, updated]) =>
+      ({ lat, lon, free, inUse, down, unknown, updated, operator: d.operator })))
+    .catch(() => []);                    // live data is a bonus; never break the page over it
+  liveCache.set(feed, { at: Date.now(), promise });
+  return promise;
+}
+
+/**
+ * Find live status for chargers. A charger gets a feed's status when its operator/name names that
+ * network (nearest feed site within 150 m; sources map sites slightly differently), or when it names
+ * no network at all (within 60 m). Chargers labelled as a different network get none.
+ */
+async function attachLive(chargers) {
+  const feeds = await Promise.all(LIVE_FEEDS.map(async (f) => ({ ...f, sites: await loadLiveFeed(f.feed) })));
+  for (const ch of chargers) {
+    const label = `${ch.op || ''} ${ch.name || ''}`;
+    let best = null, bestD = Infinity;
+    for (const f of feeds) {
+      const named = f.match.test(label);
+      if (!named && OTHER_NETWORKS.test(label)) continue;
+      const limit = named ? 150 : 60;
+      for (const s of f.sites) {
+        if (Math.abs(s.lat - ch.lat) > 0.002 || Math.abs(s.lon - ch.lon) > 0.003) continue; // quick reject
+        const d = haversine(ch, s);
+        if (d <= limit && d < bestD) { best = s; bestD = d; }
+      }
+    }
+    ch.live = best;
+  }
+}
+
+function ago(ms) {
+  const mins = Math.round((Date.now() - ms) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  const h = Math.round(mins / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
+
+function liveHtml(l) {
+  const total = l.free + l.inUse + l.down + l.unknown;
+  const stale = !l.updated || Date.now() - l.updated > 3 * 3600 * 1000;
+  const state = l.free > 0 ? 'free' : l.inUse > 0 ? 'busy' : 'down';
+  const parts = [
+    `<strong>${l.free} of ${total} free</strong>`,
+    l.inUse ? `${l.inUse} in use` : null,
+    l.down ? `${l.down} out of order` : null,
+    l.updated ? `updated ${ago(l.updated)}` : null,
+  ].filter(Boolean);
+  return `<span class="live-dot ${state}" aria-hidden="true"></span>Live: ${parts.join(' · ')}`
+    + `${stale ? ' <span class="hint">(may be out of date)</span>' : ''} <span class="hint">· ${escapeHtml(l.operator)}</span>`;
+}
+
 function speedBand(kw) {
   if (!kw) return 'unknown';
   return SPEED_BANDS.find((b) => b.max !== undefined && kw < b.max).key;
@@ -452,6 +523,7 @@ function renderResults(dwell, fit = true) {
       <h3>${i + 1}. ${escapeHtml(title)}</h3>
       ${mode === 'route' ? `<div class="journey">${escapeHtml(where)}</div>` : ''}
       <div>${speedPill}${plugs ? ` <span class="meta">· ${escapeHtml(plugs)}</span>` : ''}</div>
+      ${ch.live ? `<div class="live">${liveHtml(ch.live)}</div>` : ''}
       <div class="meta">${escapeHtml(metaBits.join(' · '))}</div>
       ${ch.cost && ch.fee !== 'no' ? `<div class="meta">Cost: ${escapeHtml(ch.cost)}</div>` : ''}
       ${kwh ? `<div class="meta">Up to ~${kwh} kWh in ${dwell} min (car's own limit may be lower)</div>` : ''}
@@ -466,6 +538,14 @@ function renderResults(dwell, fit = true) {
     li.addEventListener('click', (e) => { if (e.target.tagName !== 'A') focusCharger(i); });
     list.appendChild(li);
   });
+
+  // Fetch live status for the listed chargers, then redraw just once if any matched.
+  const listed = results.slice(0, shownCount);
+  if (listed.some((c) => c.live === undefined)) {
+    attachLive(listed.filter((c) => c.live === undefined)).then(() => {
+      if (listed.some((c) => c.live) && results[0] === listed[0]) renderResults(dwell, false);
+    });
+  }
 
   const more = $('more');
   const left = results.length - shownCount;

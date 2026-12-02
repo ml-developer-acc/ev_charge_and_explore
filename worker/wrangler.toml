@@ -1,0 +1,7 @@
+# Cloudflare Worker that serves live charger availability to the Charge & Explore site.
+# Deployed by .github/workflows/worker.yml using the CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID repo secrets.
+# Address: https://charge-and-explore-status.charge-and-explore.workers.dev
+name = "charge-and-explore-status"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
