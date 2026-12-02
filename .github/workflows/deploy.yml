@@ -5,9 +5,10 @@ name: Build data and deploy
 on:
   push:
     branches: [main]
-    paths-ignore:            # the live-status Worker deploys separately (worker.yml)
+    paths-ignore:            # the live-status Worker deploys separately (worker.yml); ios/ is the iPhone app
       - 'worker/**'
       - '.github/workflows/worker.yml'
+      - 'ios/**'
   schedule:
     - cron: '0 4 * * 1'   # Mondays 04:00 UTC
   workflow_dispatch:
@@ -80,13 +81,13 @@ jobs:
           for f in app.js mapview.js config.js style.css; do grep -q "$f?v=$v" site/index.html; done
 
       # Builds queue one after another, and an older queued build can finish after a newer one. Only publish
-      # if no newer commit has changed the site since this one (Worker-only changes don't count: they don't
+      # if no newer commit has changed the site since this one (Worker-only and iPhone-app-only changes don't count: they don't
       # start a site build, so skipping for them would leave the site behind).
       - name: Check this is still the latest site version
         id: latest
         run: |
           git fetch -q origin main
-          if git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(exclude)worker' ':(exclude).github/workflows/worker.yml'; then
+          if git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(exclude)worker' ':(exclude).github/workflows/worker.yml' ':(exclude)ios'; then
             echo "latest=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::main has newer site changes than ${GITHUB_SHA::7}; not publishing this build (the newer build will)."
