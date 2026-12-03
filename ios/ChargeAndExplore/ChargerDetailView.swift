@@ -125,6 +125,17 @@ struct ChargerDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { if model.path.isEmpty { model.closeCharger() } }
         .mapItemDetailSheet(item: $placeCard)
+        #if DEBUG
+        // Screenshot hook: `-demoPlace 1` opens the first named place's card.
+        .task {
+            guard let n = UserDefaults.standard.string(forKey: "demoPlace").flatMap(Int.init),
+                  let item = model.charger(id) else { return }
+            let named = item.activities.filter { $0.name != nil }
+            guard named.indices.contains(n - 1) else { return }
+            try? await Task.sleep(for: .seconds(1))
+            openPlace(named[n - 1])
+        }
+        #endif
     }
 
     private func placeRow(_ p: NearbyPlace) -> some View {
