@@ -1,0 +1,131 @@
+import CoreLocation
+import Foundation
+import MapKit
+import ChargeCore
+
+enum AppError: LocalizedError {
+    case notFound(String)
+    case noRoute
+    case locationDenied
+    case locationUnavailable
+    case missingPlace(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .notFound(q): "Couldn't find “\(q)”. Try a town, postcode or address."
+        case .noRoute: "Couldn't plan a driving route between those places."
+        case .locationDenied: "Location access is off. Turn it on in Settings → Charge & Explore, or type a place instead."
+        case .locationUnavailable: "Couldn't get your location just now. Try again, or type a place instead."
+        case let .missingPlace(what): what
+        }
+    }
+}
+
+extension Coordinate {
+    init(_ c: CLLocationCoordinate2D) { self.init(lat: c.latitude, lon: c.longitude) }
+    var cl: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: lat, longitude: lon) }
+}
+
+extension MKMapItem {
+    static func at(_ c: CLLocationCoordinate2D) -> MKMapItem {
+        if #available(iOS 26.0, *) {
+            return MKMapItem(location: CLLocation(latitude: c.latitude, longitude: c.longitude), address: nil)
+        }
+        return MKMapItem(placemark: MKPlacemark(coordinate: c))
+    }
+
+    var coordinate: CLLocationCoordinate2D {
+        if #available(iOS 26.0, *) { return location.coordinate }
+        return placemark.coordinate
+    }
+}
+
+/// Apple's place search and driving directions (free in iPhone apps).
+enum Places {
+    static let ukRegion = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 54.4, longitude: -2.6),
+        span: MKCoordinateSpan(latitudeDelta: 11, longitudeDelta: 11))
+
+    static func find(_ query: String) async throws -> CLLocationCoordinate2D {
+        let req = MKLocalSearch.Request()
+        req.naturalLanguageQuery = query
+        req.region = ukRegion
+        req.resultTypes = [.address, .pointOfInterest]
+        let resp = try await MKLocalSearch(request: req).start()
+        guard let item = resp.mapItems.first else { throw AppError.notFound(query) }
+        return item.coordinate
+    }
+
+    static func drive(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) async throws -> MKRoute {
+        let req = MKDirections.Request()
+        req.source = .at(a)
+        req.destination = .at(b)
+        req.transportType = .automobile
+        let resp = try await MKDirections(request: req).calculate()
+        guard let route = resp.routes.first else { throw AppError.noRoute }
+        return route
+    }
+}
+
+extension MKPolyline {
+    var coordinates: [CLLocationCoordinate2D] {
+        let pts = points()
+        return (0..<pointCount).map { pts[$0].coordinate }
+    }
+}
+
+/// One-shot location requests, asking permission the first time.
+@MainActor
+final class LocationManager: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private var waiting: [CheckedContinuation<CLLocationCoordinate2D, Error>] = []
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    var isAuthorized: Bool {
+        [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus)
+    }
+
+    func current() async throws -> CLLocationCoordinate2D {
+        if [.denied, .restricted].contains(manager.authorizationStatus) { throw AppError.locationDenied }
+        return try await withCheckedThrowingContinuation { cont in
+            waiting.append(cont)
+            if manager.authorizationStatus == .notDetermined {
+                manager.requestWhenInUseAuthorization()
+            } else {
+                manager.requestLocation()
+            }
+        }
+    }
+
+    private func finish(_ result: Result<CLLocationCoordinate2D, Error>) {
+        let conts = waiting
+        waiting.removeAll()
+        conts.forEach { $0.resume(with: result) }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
+        let status = m.authorizationStatus
+        Task { @MainActor in
+            guard !self.waiting.isEmpty else { return }
+            switch status {
+            case .authorizedWhenInUse, .authorizedAlways: self.manager.requestLocation()
+            case .denied, .restricted: self.finish(.failure(AppError.locationDenied))
+            default: break
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ m: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let c = locations.last?.coordinate else { return }
+        Task { @MainActor in self.finish(.success(c)) }
+    }
+
+    nonisolated func locationManager(_ m: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor in self.finish(.failure(AppError.locationUnavailable)) }
+    }
+}
