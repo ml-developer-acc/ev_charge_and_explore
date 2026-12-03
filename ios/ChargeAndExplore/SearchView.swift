@@ -1,3 +1,4 @@
+import MapKit
 import SwiftUI
 import ChargeCore
 
@@ -21,18 +22,21 @@ struct SearchView: View {
 
                 if model.mode == .near {
                     LocationField(title: "Where are you?", placeholder: "Town, postcode or address",
-                                  text: $model.placeText, usesMyLocation: $model.placeIsMyLocation)
+                                  text: $model.placeText, usesMyLocation: $model.placeIsMyLocation,
+                                  picked: $model.placePicked, isActive: focus == .place) { focus = nil }
                         .focused($focus, equals: .place)
                         .submitLabel(.search)
                         .onSubmit(find)
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
                         LocationField(title: "From", placeholder: "Start: town, postcode or address",
-                                      text: $model.fromText, usesMyLocation: $model.fromIsMyLocation)
+                                      text: $model.fromText, usesMyLocation: $model.fromIsMyLocation,
+                                      picked: $model.fromPicked, isActive: focus == .from) { focus = .to }
                             .focused($focus, equals: .from)
                             .submitLabel(.next)
                             .onSubmit { focus = .to }
-                        LocationField(title: "To", placeholder: "Destination", text: $model.toText, usesMyLocation: nil)
+                        LocationField(title: "To", placeholder: "Destination", text: $model.toText, usesMyLocation: nil,
+                                      picked: $model.toPicked, isActive: focus == .to) { focus = nil }
                             .focused($focus, equals: .to)
                             .submitLabel(.search)
                             .onSubmit(find)
@@ -118,6 +122,19 @@ struct SearchView: View {
             .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onChange(of: focus) { _, f in if f != nil { model.detent = .large } }
+        #if DEBUG
+        // Screenshot hook: `-demoTypeTo "Paddington"` types into the To field of a journey.
+        .task {
+            guard let typed = UserDefaults.standard.string(forKey: "demoTypeTo") else { return }
+            model.mode = .journey
+            model.fromText = "Bath"
+            try? await Task.sleep(for: .seconds(1.5))
+            focus = .to
+            try? await Task.sleep(for: .seconds(0.5))
+            model.toText = typed
+        }
+        #endif
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showFilters) { FiltersView() }
     }
@@ -143,28 +160,39 @@ struct SearchView: View {
     }
 }
 
-/// A text field with an optional "use my location" button.
+/// A place field with live suggestions (as in Apple Maps) and an optional "use my location" option.
 struct LocationField: View {
     let title: String
     let placeholder: String
     @Binding var text: String
     var usesMyLocation: Binding<Bool>?
+    @Binding var picked: PickedPlace?
+    let isActive: Bool
+    var onPicked: () -> Void = {}
+
+    @StateObject private var suggester = PlaceSuggester()
+    @State private var resolving: String?
+
+    private var isMine: Bool { usesMyLocation?.wrappedValue == true }
+    private var showsList: Bool {
+        guard isActive, !isMine, picked?.title != text || text.isEmpty else { return false }
+        return !suggester.suggestions.isEmpty || (text.isEmpty && usesMyLocation != nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.subheadline.weight(.semibold))
             HStack(spacing: 8) {
                 HStack {
-                    Image(systemName: usesMyLocation?.wrappedValue == true ? "location.fill" : "magnifyingglass")
-                        .foregroundStyle(usesMyLocation?.wrappedValue == true ? Color.accentColor : .secondary)
+                    Image(systemName: isMine ? "location.fill" : picked?.title == text && !text.isEmpty ? "mappin.circle.fill" : "magnifyingglass")
+                        .foregroundStyle(isMine || picked?.title == text ? Color.accentColor : .secondary)
                     TextField(placeholder, text: $text)
                         .textInputAutocapitalization(.words)
                         .autocorrectionDisabled()
-                        .onChange(of: text) { _, new in
-                            if new != "Current location" { usesMyLocation?.wrappedValue = false }
-                        }
-                    if !text.isEmpty {
-                        Button { text = ""; usesMyLocation?.wrappedValue = false } label: {
+                    if resolving != nil {
+                        ProgressView()
+                    } else if !text.isEmpty {
+                        Button { text = ""; usesMyLocation?.wrappedValue = false; picked = nil } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
                         }
                         .accessibilityLabel("Clear")
@@ -175,10 +203,7 @@ struct LocationField: View {
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
                 if let mine = usesMyLocation {
-                    Button {
-                        mine.wrappedValue = true
-                        text = "Current location"
-                    } label: {
+                    Button { useMyLocation(mine) } label: {
                         Image(systemName: "location")
                             .font(.system(size: 17, weight: .semibold))
                             .frame(width: 44, height: 44)
@@ -187,6 +212,76 @@ struct LocationField: View {
                     .accessibilityLabel("Use my current location")
                 }
             }
+
+            if showsList {
+                VStack(spacing: 0) {
+                    if text.isEmpty, let mine = usesMyLocation {
+                        suggestionRow(icon: "location.fill", title: "Current location", subtitle: nil, tint: .accentColor) {
+                            useMyLocation(mine)
+                        }
+                    }
+                    ForEach(Array(suggester.suggestions.enumerated()), id: \.offset) { i, s in
+                        if i > 0 || (text.isEmpty && usesMyLocation != nil) { Divider().padding(.leading, 44) }
+                        suggestionRow(icon: s.subtitle.isEmpty ? "magnifyingglass" : "mappin.circle.fill",
+                                      title: s.title, subtitle: s.subtitle.isEmpty ? nil : s.subtitle, tint: .red) { pick(s) }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: showsList)
+        .onChange(of: text) { _, new in
+            if new != "Current location" { usesMyLocation?.wrappedValue = false }
+            if picked?.title != new { picked = nil }
+            if isActive && picked == nil && !isMine { suggester.update(new) }
+        }
+        .onChange(of: isActive) { _, active in
+            if active && picked == nil && !isMine { suggester.update(text) } else if !active { suggester.clear() }
+        }
+    }
+
+    private func suggestionRow(icon: String, title: String, subtitle: String?, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 18))
+                    .foregroundStyle(tint)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
+                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func useMyLocation(_ mine: Binding<Bool>) {
+        mine.wrappedValue = true
+        picked = nil
+        text = "Current location"
+        suggester.clear()
+        onPicked()
+    }
+
+    private func pick(_ s: MKLocalSearchCompletion) {
+        resolving = s.title
+        Task {
+            defer { resolving = nil }
+            guard let c = try? await PlaceSuggester.resolve(s) else {
+                // Fall back to plain search when the suggestion can't be resolved.
+                text = s.title
+                return
+            }
+            picked = PickedPlace(title: s.title, coordinate: c) // set first, so the text change keeps it
+            text = s.title
+            suggester.clear()
+            onPicked()
         }
     }
 }

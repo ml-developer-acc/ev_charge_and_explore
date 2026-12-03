@@ -67,6 +67,70 @@ enum Places {
     }
 }
 
+/// Place suggestions as you type (Apple's search completer, as in the Maps app), biased to the UK.
+@MainActor
+final class PlaceSuggester: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
+    @Published private(set) var suggestions: [MKLocalSearchCompletion] = []
+    private let completer = MKLocalSearchCompleter()
+
+    override init() {
+        super.init()
+        completer.delegate = self
+        completer.region = Places.ukRegion
+        completer.resultTypes = [.address, .pointOfInterest]
+        // UK-only app: keep suggestions inside the region rather than just preferring it (iOS 18+).
+        if #available(iOS 18.0, *) { completer.regionPriority = .required }
+    }
+
+    func update(_ text: String) {
+        let q = text.trimmingCharacters(in: .whitespaces)
+        if q.count < 2 {
+            completer.cancel()
+            suggestions = []
+        } else {
+            completer.queryFragment = q
+        }
+    }
+
+    func clear() {
+        completer.cancel()
+        suggestions = []
+    }
+
+    nonisolated func completerDidUpdateResults(_ c: MKLocalSearchCompleter) {
+        // Drop repeats (Apple sometimes returns the same place twice) and anything clearly outside the UK.
+        let abroad = ["United States", "Australia", "Canada", "New Zealand", "Ireland", "France", "Jamaica", "South Africa"]
+        var seen = Set<String>()
+        let results = c.results.filter { r in
+            let key = "\(r.title)|\(r.subtitle)"
+            guard seen.insert(key).inserted else { return false }
+            let lastPart = r.subtitle.split(separator: ",").last?.trimmingCharacters(in: .whitespaces) ?? ""
+            return !abroad.contains(lastPart)
+        }
+        Task { @MainActor in self.suggestions = Array(results.prefix(5)) }
+    }
+
+    nonisolated func completer(_ c: MKLocalSearchCompleter, didFailWithError error: Error) {
+        Task { @MainActor in self.suggestions = [] }
+    }
+
+    /// The exact coordinate of a picked suggestion.
+    static func resolve(_ s: MKLocalSearchCompletion) async throws -> CLLocationCoordinate2D {
+        let resp = try await MKLocalSearch(request: MKLocalSearch.Request(completion: s)).start()
+        guard let item = resp.mapItems.first else { throw AppError.notFound(s.title) }
+        return item.coordinate
+    }
+}
+
+/// A place the person picked from the suggestions, so searching uses it without looking the name up again.
+struct PickedPlace: Equatable {
+    let title: String
+    let coordinate: CLLocationCoordinate2D
+    static func == (a: Self, b: Self) -> Bool {
+        a.title == b.title && a.coordinate.latitude == b.coordinate.latitude && a.coordinate.longitude == b.coordinate.longitude
+    }
+}
+
 extension MKPolyline {
     var coordinates: [CLLocationCoordinate2D] {
         let pts = points()

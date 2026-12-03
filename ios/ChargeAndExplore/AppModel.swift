@@ -70,9 +70,12 @@ final class AppModel {
     var mode: SearchMode = .near { didSet { if oldValue != mode { modeChanged() } } }
     var placeText = ""
     var placeIsMyLocation = false
+    var placePicked: PickedPlace?
     var fromText = ""
     var fromIsMyLocation = false
+    var fromPicked: PickedPlace?
     var toText = ""
+    var toPicked: PickedPlace?
     var stopWindow: StopWindow = .halfway
     var dwell = 45
     var activities: Set<String> = ["coffee", "food"]
@@ -203,8 +206,10 @@ final class AppModel {
         }
     }
 
-    private func point(for text: String, myLocation: Bool, emptyMessage: String) async throws -> CLLocationCoordinate2D {
+    private func point(for text: String, myLocation: Bool, picked: PickedPlace?, emptyMessage: String) async throws -> CLLocationCoordinate2D {
         if myLocation { loadingText = "Getting your location…"; return try await location.current() }
+        // A suggestion the person tapped: use its exact spot, as long as the text still matches it.
+        if let picked, picked.title == text { return picked.coordinate }
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { throw AppError.missingPlace(emptyMessage) }
         loadingText = "Finding \(q)…"
@@ -212,7 +217,7 @@ final class AppModel {
     }
 
     private func searchNear(_ o: SearchOptions) async throws {
-        let p = try await point(for: placeText, myLocation: placeIsMyLocation, emptyMessage: "Enter a place, or use your current location.")
+        let p = try await point(for: placeText, myLocation: placeIsMyLocation, picked: placePicked, emptyMessage: "Enter a place, or use your current location.")
         loadingText = "Loading chargers…"
         let near = try await client.chargers(near: Coordinate(p), radius: Double(radiusKm) * 1000)
         let ranked = Ranker.rank(near.map { ($0.charger, $0.distance, nil) }, options: o, detourScale: 20_000)
@@ -234,8 +239,8 @@ final class AppModel {
     }
 
     private func searchJourney(_ o: SearchOptions) async throws {
-        let a = try await point(for: fromText, myLocation: fromIsMyLocation, emptyMessage: "Enter where you're starting from.")
-        let b = try await point(for: toText, myLocation: false, emptyMessage: "Enter where you're going.")
+        let a = try await point(for: fromText, myLocation: fromIsMyLocation, picked: fromPicked, emptyMessage: "Enter where you're starting from.")
+        let b = try await point(for: toText, myLocation: false, picked: toPicked, emptyMessage: "Enter where you're going.")
         loadingText = "Planning the route…"
         let route = try await Places.drive(from: a, to: b)
         let sampled = SampledRoute(coordinates: route.polyline.coordinates.map(Coordinate.init), distance: route.distance,
