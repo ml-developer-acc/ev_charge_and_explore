@@ -118,6 +118,9 @@ struct ChargerRow: View {
                         Text(p.category.emoji)
                         Text(p.name ?? "").lineLimit(1)
                         Text("\(Geo.walkMinutes(p.distance)) min").foregroundStyle(.secondary)
+                        if let hrs = p.atStop, hrs.known {
+                            Text("· \(hrs.label)").foregroundStyle(hrs.soon ? Color.orange : Color.green)
+                        }
                     }
                     .font(.caption)
                     .padding(.horizontal, 8).padding(.vertical, 4)

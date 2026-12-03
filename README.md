@@ -39,6 +39,10 @@ so a search takes well under a second.
   the tiles), so "Type 2 + Rapid" excludes a site whose Type 2 is only 7 kW even if its CCS is 50 kW. Speed bands:
   Slow under 7 kW, Fast 7–22, Rapid 25–99, Ultra-rapid 100+, Unknown. Dots are coloured by speed on a one-hue scale
   (deeper/brighter = faster) checked for colour-blind safety against both grey map backgrounds.
+- **Opening hours** come from OpenStreetMap's `opening_hours` tag. `scripts/opening_hours.py` turns the common formats
+  (about 96–98% of values in tests) into a weekly timetable stored with each place. Places closed during your stop
+  (on a journey: when you'd arrive) are left out of the ranking; places with no listed hours still count, slightly
+  less than ones known to be open. Only about 1 in 4 cafés and restaurants have hours in OpenStreetMap.
 - **Distance to parks** is measured to the nearest point of the park's outline, not its centre.
 - **Place search** uses postcodes.io for UK postcodes and Nominatim (limited to the UK) for anything else.
 - **Journey mode** ("On a journey"): gets a driving route from a free OSRM server (routing.openstreetmap.de, with

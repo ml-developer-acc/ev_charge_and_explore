@@ -26,6 +26,7 @@ from collections import defaultdict
 import osmium
 
 import ocm
+import opening_hours
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -195,7 +196,8 @@ def read_osm(path, cat_lookup, keys):
         if cat is None:
             continue
         centroid, rep = summarise_points(pts)
-        places.append({'lat': centroid[0], 'lon': centroid[1], 'pts': rep, 'cat': cat, 'name': tags.get('name')})
+        places.append({'lat': centroid[0], 'lon': centroid[1], 'pts': rep, 'cat': cat, 'name': tags.get('name'),
+                       'oh': opening_hours.parse(tags.get('opening_hours'))})
     return chargers, places
 
 
@@ -328,7 +330,11 @@ def write_tiles(chargers, places, out_dir, source, sources, attribution):
                 if pi not in local:
                     p = places[pi]
                     local[pi] = len(out_places)
-                    out_places.append([round(p['lat'], 5), round(p['lon'], 5), p['cat'], p['name']])
+                    # [lat, lon, category, name, weekly hours]; hours left off when unknown (see opening_hours.py)
+                    rec = [round(p['lat'], 5), round(p['lon'], 5), p['cat'], p['name']]
+                    if p.get('oh'):
+                        rec.append(p['oh'])
+                    out_places.append(rec)
                 near.append([local[pi], d])
             rec = {'id': c['id'], 'lat': round(c['lat'], 5), 'lon': round(c['lon'], 5), 'near': near}
             if c.get('op') == c.get('name'):

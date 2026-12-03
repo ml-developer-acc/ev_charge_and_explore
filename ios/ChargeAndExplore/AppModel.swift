@@ -220,7 +220,7 @@ final class AppModel {
         let p = try await point(for: placeText, myLocation: placeIsMyLocation, picked: placePicked, emptyMessage: "Enter a place, or use your current location.")
         loadingText = "Loading chargers…"
         let near = try await client.chargers(near: Coordinate(p), radius: Double(radiusKm) * 1000)
-        let ranked = Ranker.rank(near.map { ($0.charger, $0.distance, nil) }, options: o, detourScale: 20_000)
+        let ranked = Ranker.rank(near.map { ($0.charger, $0.distance, nil, 0) }, options: o, detourScale: 20_000)
         origin = p
         journey = nil
         let walk = Geo.walkMinutes(o.walkRadius)
@@ -250,7 +250,9 @@ final class AppModel {
         let window = stopWindow.range
         let along = try await client.chargers(along: sampled, corridor: corridor)
             .filter { window.contains($0.along / route.distance) }
-        let ranked = Ranker.rank(along.map { ($0.charger, 2 * $0.offRoute, $0.along) }, options: o, detourScale: 4_000)
+        let ranked = Ranker.rank(along.map { ($0.charger, 2 * $0.offRoute, $0.along,
+                                              route.expectedTravelTime * $0.along / route.distance / 60) }, // arrival, minutes from now
+                                 options: o, detourScale: 4_000)
         journey = Journey(route: route, from: a, to: b, sampled: sampled)
         origin = nil
         let trip = "\(Format.km(route.distance)), \(Format.duration(route.expectedTravelTime))"

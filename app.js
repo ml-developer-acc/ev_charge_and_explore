@@ -177,7 +177,7 @@ function loadTile(key) {
   if (!tileCache.has(key)) {
     // ?v=<build time> so a new weekly build never mixes with cached tiles from the last one.
     const p = fetchJson(`data/tiles/${key}.json?v=${encodeURIComponent(INDEX.built)}`).then((tile) => {
-      const places = tile.places.map(([lat, lon, ci, name]) => ({ lat, lon, cat: CATEGORIES[ci], name }));
+      const places = tile.places.map(([lat, lon, ci, name, oh]) => ({ lat, lon, cat: CATEGORIES[ci], name, hours: parseWeek(oh) }));
       return tile.chargers.map((c) => ({
         ...c,
         nearby: c.near.map(([pi, dist]) => ({ ...places[pi], dist })),
@@ -317,6 +317,88 @@ function formatDuration(s) {
 // ---------------------------------------------------------------------------
 // Ranking
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Opening hours (from OpenStreetMap, turned into a weekly timetable by scripts/opening_hours.py)
+// Times are minutes since Monday 00:00, UK time.
+// ---------------------------------------------------------------------------
+const DAY_MIN = 1440;
+
+/** "420-1080|…" (7 days, Monday first) -> [[ [420, 1080] ], …]; null when hours aren't known. */
+function parseWeek(text) {
+  if (!text) return null;
+  const days = text.split('|');
+  if (days.length !== 7) return null;
+  return days.map((d) => (d ? d.split(',').map((r) => r.split('-').map(Number)) : []));
+}
+
+/** Now in UK time, as minutes since Monday 00:00 (the hours are UK local time, whatever the device clock says). */
+function ukNow() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  const day = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(parts.weekday);
+  return day * DAY_MIN + Number(parts.hour) * 60 + Number(parts.minute);
+}
+
+/** Minutes a place is open between `from` and `from + len` (the window may run past midnight or Sunday). */
+function openMinutes(week, from, len) {
+  let total = 0;
+  for (let d = Math.floor(from / DAY_MIN); d <= Math.floor((from + len) / DAY_MIN); d++) {
+    for (const [a, b] of week[((d % 7) + 7) % 7]) {
+      const lo = Math.max(from, d * DAY_MIN + a), hi = Math.min(from + len, d * DAY_MIN + b);
+      if (hi > lo) total += hi - lo;
+    }
+  }
+  return total;
+}
+
+/** If open at `at`, when it next closes (following opening past midnight); Infinity if it never does. */
+function closingTime(week, at) {
+  let t = at;
+  for (let guard = 0; guard < 8; guard++) {
+    const d = Math.floor(t / DAY_MIN), m = t - d * DAY_MIN;
+    const span = week[((d % 7) + 7) % 7].find(([a, b]) => a <= m && m < b);
+    if (!span) return t === at ? null : t;
+    t = d * DAY_MIN + span[1];
+    if (span[1] < DAY_MIN) return t;
+  }
+  return Infinity;
+}
+
+/** Next opening time after `at`, within a week. */
+function openingTime(week, at) {
+  for (let d = Math.floor(at / DAY_MIN); d <= Math.floor(at / DAY_MIN) + 7; d++) {
+    for (const [a] of week[((d % 7) + 7) % 7]) {
+      if (d * DAY_MIN + a >= at) return d * DAY_MIN + a;
+    }
+  }
+  return null;
+}
+
+const clock = (t) => {
+  const m = ((t % DAY_MIN) + DAY_MIN) % DAY_MIN;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+};
+
+/**
+ * Can you use this place during a stop from `arrival` for `dwell` minutes? A place counts if it's open for
+ * at least the first half-hour's worth of the stop (or the whole stop, if shorter). Unknown hours count.
+ * label: "open till 18:00", "closes soon (17:30)", "opens 10:00", "open 24 hours"; soon: closes during the stop.
+ */
+function hoursDuringStop(week, arrival, dwell) {
+  if (!week) return { known: false, usable: true, label: '' };
+  const need = Math.min(dwell, 30);
+  const usable = openMinutes(week, arrival, dwell) >= need;
+  const closes = closingTime(week, arrival);
+  if (closes === Infinity) return { known: true, usable, label: 'open 24 hours' };
+  if (closes != null) {
+    const soon = closes < arrival + dwell;
+    return { known: true, usable, soon, label: soon ? `closes ${clock(closes)}` : `open till ${clock(closes)}` };
+  }
+  const opens = openingTime(week, arrival);
+  return { known: true, usable, label: usable && opens != null ? `opens ${clock(opens)}` : 'closed' };
+}
+
 /**
  * Each charger needs `detourM`: how far out of your way it is (distance from you, or there-and-back
  * off the route). `detourScale` sets how hard detours are penalised.
@@ -333,7 +415,13 @@ function rankChargers(chargers, opts) {
     const hasToilets = ch.wc || nearby.some((p) => p.cat.key === 'toilets');
     if (needToilets && !hasToilets) continue;
 
-    const activities = nearby.filter((p) => selectedKeys.has(p.cat.key));
+    // When you'd be there: now near a place; on a journey, now plus the drive to this charger.
+    const arrival = (opts.now ?? ukNow()) + Math.round(ch.arrivalOffsetMin || 0);
+    let closedLeftOut = 0;
+    const activities = nearby
+      .filter((p) => selectedKeys.has(p.cat.key))
+      .map((p) => ({ ...p, hrs: hoursDuringStop(p.hours, arrival, dwell) }))
+      .filter((p) => p.hrs.usable || (closedLeftOut++, false));
     if (!activities.length) continue;
 
     // Closer places count more, named places count more, a mix of categories counts more,
@@ -344,7 +432,8 @@ function rankChargers(chargers, opts) {
       const n = (perCat[p.cat.key] = (perCat[p.cat.key] || 0) + 1);
       const closeness = 1 - p.dist / walkM;
       const fit = dwell >= p.cat.minDwell ? 1 : 0.35;
-      score += (0.4 + closeness) * (p.name ? 1 : 0.5) * fit / Math.sqrt(n);
+      const known = p.hrs.known ? 1 : 0.9; // a place known to be open beats one with unknown hours
+      score += (0.4 + closeness) * (p.name ? 1 : 0.5) * fit * known / Math.sqrt(n);
     }
     score *= 1 + 0.25 * (Object.keys(perCat).length - 1);
     score /= 1 + ch.detourM / detourScale;
@@ -353,7 +442,7 @@ function rankChargers(chargers, opts) {
     const kwh = m.effKw ? m.effKw * dwell / 60 : null;
     score *= kwh == null ? 0.8 : 0.55 + 0.45 * Math.min(1, kwh / 20);
 
-    scored.push({ ...ch, ...m, activities, perCat, hasToilets, score });
+    scored.push({ ...ch, ...m, activities, perCat, hasToilets, score, closedLeftOut, arrival });
   }
 
   return scored.sort((a, b) => b.score - a.score);
@@ -540,7 +629,8 @@ function cardHtml(ch, i, dwell) {
     .map(([k, n]) => `${CATEGORIES.find((x) => x.key === k).emoji} ${n >= cap ? `${cap}+` : n}`)
     .join(' ') + (ch.hasToilets ? ' 🚻' : '');
   const places = shown.map((p) =>
-    `<li class="place" title="${escapeHtml(p.cat.label)}">${p.cat.emoji} <b>${escapeHtml(p.name)}</b> <span>${walkMins(p.dist)} min</span></li>`).join('')
+    `<li class="place" title="${escapeHtml(p.cat.label)}">${p.cat.emoji} <b>${escapeHtml(p.name)}</b> <span>${walkMins(p.dist)} min</span>`
+    + `${p.hrs.label ? `<span class="hrs${p.hrs.soon ? ' soon' : ''}">· ${escapeHtml(p.hrs.label)}</span>` : ''}</li>`).join('')
     + `<li class="place more" title="Places within your walk, by type">${counts}</li>`;
 
   const sourceLink = ch.src === 'ocm'
@@ -770,7 +860,8 @@ async function searchRoute(filters, labels) {
   const stopWhen = $('stop-at').selectedOptions[0].textContent.toLowerCase();
   const chargers = (await chargersAlongRoute(sampleRoute(lastRoute.coords), corridorM))
     .filter((c) => c.alongM >= fromM && c.alongM <= toM)
-    .map((c) => ({ ...c, detourM: 2 * c.offRouteM })); // there and back
+    // there and back; and when you'd get there, so opening hours are checked for your arrival time
+    .map((c) => ({ ...c, detourM: 2 * c.offRouteM, arrivalOffsetMin: lastRoute.durS * c.alongM / lastRoute.distM / 60 }));
   results = rankChargers(chargers, { ...filters, detourScale: 4000 }); // detours matter more on a journey
   applySort();
   lastWalkM = filters.walkM;

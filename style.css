@@ -384,6 +384,8 @@ input::placeholder { color: var(--faint); }
 .place b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .place span { color: var(--muted); white-space: nowrap; }
 .place.more { color: var(--muted); }
+.place .hrs { color: var(--free); }
+.place .hrs.soon { color: var(--busy); }
 
 .card-actions { display: flex; gap: 16px; font-size: 13px; font-weight: 600; padding-top: 2px; }
 

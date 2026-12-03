@@ -79,7 +79,7 @@ final class PlaceSuggester: NSObject, ObservableObject, MKLocalSearchCompleterDe
         completer.region = Places.ukRegion
         completer.resultTypes = [.address, .pointOfInterest]
         // UK-only app: keep suggestions inside the region rather than just preferring it (iOS 18+).
-        if #available(iOS 18.0, *) { completer.regionPriority = .required }
+        completer.regionPriority = .required
     }
 
     func update(_ text: String) {
@@ -135,6 +135,31 @@ extension MKPolyline {
     var coordinates: [CLLocationCoordinate2D] {
         let pts = points()
         return (0..<pointCount).map { pts[$0].coordinate }
+    }
+}
+
+extension Places {
+    /// Find a named place in Apple Maps near a spot, for its place card (hours, ratings, photos).
+    /// Returns nil when Apple has nothing by that name within ~250 m.
+    static func appleMapItem(named name: String, near c: CLLocationCoordinate2D) async -> MKMapItem? {
+        let req = MKLocalSearch.Request()
+        req.naturalLanguageQuery = name
+        req.region = MKCoordinateRegion(center: c, latitudinalMeters: 800, longitudinalMeters: 800)
+        req.resultTypes = .pointOfInterest
+        req.regionPriority = .required
+        guard let items = try? await MKLocalSearch(request: req).start().mapItems else { return nil }
+        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        return items
+            .map { ($0, CLLocation(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude).distance(from: here)) }
+            .filter { $0.1 < 250 }
+            .min { $0.1 < $1.1 }?.0
+    }
+
+    /// Apple Maps search for a name near a spot (fallback when there's no place card).
+    static func appleMapsSearchURL(_ name: String, near c: CLLocationCoordinate2D) -> URL? {
+        var comps = URLComponents(string: "https://maps.apple.com/")
+        comps?.queryItems = [URLQueryItem(name: "q", value: name), URLQueryItem(name: "sll", value: "\(c.latitude),\(c.longitude)")]
+        return comps?.url
     }
 }
 

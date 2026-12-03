@@ -52,7 +52,9 @@ public actor DataClient {
         if let t = tiles[key] { return try await t.value }
         let (cats, idx) = try await loadMeta()
         var comps = URLComponents(url: site.appendingPathComponent("data/tiles/\(key).json"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "v", value: idx.built)] // a new weekly build never mixes with cached tiles
+        if !site.isFileURL { // a new weekly build never mixes with cached tiles (not needed for local test copies)
+            comps.queryItems = [URLQueryItem(name: "v", value: idx.built)]
+        }
         let url = comps.url!
         let task = Task { () throws -> [Charger] in
             let raw = try await get(url, as: RawTile.self)

@@ -40,6 +40,10 @@ public struct NearbyPlace: Hashable, Sendable {
     public let name: String?
     /// Walking-distance proxy: metres from the charger (to the nearest edge for parks).
     public let distance: Double
+    /// Weekly opening hours, when OpenStreetMap has them.
+    public let hours: WeeklyHours?
+    /// Set by the ranking: can it be used during this stop, and a label like "open till 18:00".
+    public var atStop: HoursAtStop? = nil
 }
 
 /// A connector type at a site with its own power, e.g. ("CCS", 150).
@@ -84,13 +88,14 @@ struct RawTile: Decodable {
 }
 
 struct RawPlace: Decodable {
-    let lat: Double, lon: Double, cat: Int, name: String?
+    let lat: Double, lon: Double, cat: Int, name: String?, hours: String?
     init(from decoder: Decoder) throws {
         var c = try decoder.unkeyedContainer()
         lat = try c.decode(Double.self)
         lon = try c.decode(Double.self)
         cat = try c.decode(Int.self)
-        name = try c.decodeIfPresent(String.self)
+        name = c.isAtEnd ? nil : try c.decodeIfPresent(String.self)
+        hours = c.isAtEnd ? nil : try c.decodeIfPresent(String.self) // newer builds: weekly hours
     }
 }
 
@@ -142,7 +147,8 @@ extension Charger {
             guard pair.count == 2, let i = Int(exactly: pair[0]), places.indices.contains(i) else { return nil }
             let p = places[i]
             guard categories.indices.contains(p.cat) else { return nil }
-            return NearbyPlace(coordinate: Coordinate(lat: p.lat, lon: p.lon), category: categories[p.cat], name: p.name, distance: pair[1])
+            return NearbyPlace(coordinate: Coordinate(lat: p.lat, lon: p.lon), category: categories[p.cat], name: p.name,
+                               distance: pair[1], hours: WeeklyHours(p.hours))
         }
     }
 }

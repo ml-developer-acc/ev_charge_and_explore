@@ -1,3 +1,4 @@
+import MapKit
 import SwiftUI
 import ChargeCore
 
@@ -6,6 +7,9 @@ struct ChargerDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.openURL) private var openURL
+    /// Apple Maps place card being shown, and which place is being looked up.
+    @State private var placeCard: MKMapItem?
+    @State private var lookingUp: String?
 
     var body: some View {
         if let item = model.charger(id) {
@@ -95,16 +99,17 @@ struct ChargerDetailView: View {
                 }
 
                 section("Within a \(Geo.walkMinutes(model.walkRadius))-minute walk") {
-                    ForEach(Array(item.activities.prefix(20).enumerated()), id: \.offset) { _, p in
-                        HStack(spacing: 10) {
-                            Text(p.category.emoji).frame(width: 24)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(p.name ?? p.category.label).lineLimit(1)
-                                if p.name != nil { Text(p.category.label).font(.caption).foregroundStyle(.secondary) }
-                            }
-                            Spacer()
-                            Text("\(Geo.walkMinutes(p.distance)) min").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
-                        }
+                    ForEach(Array(item.activities.prefix(20).enumerated()), id: \.offset) { i, p in
+                        if i > 0 { Divider() }
+                        Button { openPlace(p) } label: { placeRow(p) }
+                            .buttonStyle(.plain)
+                            .disabled(p.name == nil)
+                    }
+                    if item.closedLeftOut > 0 {
+                        Label("\(item.closedLeftOut) more \(item.closedLeftOut == 1 ? "place is" : "places are") closed during your stop",
+                              systemImage: "moon.zzz")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     if item.hasToilets {
                         HStack(spacing: 10) {
@@ -119,6 +124,51 @@ struct ChargerDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { if model.path.isEmpty { model.closeCharger() } }
+        .mapItemDetailSheet(item: $placeCard)
+    }
+
+    private func placeRow(_ p: NearbyPlace) -> some View {
+        HStack(spacing: 10) {
+            Text(p.category.emoji).frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(p.name ?? p.category.label).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(p.category.label)
+                    if let hrs = p.atStop, hrs.known {
+                        Text("·")
+                        Text(hrs.label).foregroundStyle(hrs.soon ? Color.orange : Color.green)
+                    } else if p.name != nil {
+                        Text("· hours not listed")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("\(Geo.walkMinutes(p.distance)) min").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+            if p.name != nil {
+                if lookingUp == p.name {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// Show Apple's place card (hours, ratings, photos); if Apple Maps doesn't know the place, search for it there.
+    private func openPlace(_ p: NearbyPlace) {
+        guard let name = p.name, lookingUp == nil else { return }
+        lookingUp = name
+        Task {
+            defer { lookingUp = nil }
+            if let item = await Places.appleMapItem(named: name, near: p.coordinate.cl) {
+                placeCard = item
+            } else if let url = Places.appleMapsSearchURL(name, near: p.coordinate.cl) {
+                openURL(url)
+            }
+        }
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
